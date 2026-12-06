@@ -65,7 +65,9 @@ verified on physical units.
   button to select. The third knob adjusts loop length. The bottom-right
   screen button toggles loops in deck view and starts preview in Browse.
   Turn the first knob in a track list to sort and use the top-left screen
-  button to change the direction. These assignments use the controls
+  button to change the direction. **Shift + Remix** opens Stems mode.
+  Pads 1–4 toggle Vocal, Harmonic, Bass, and Drums, and pads 5–8 solo those
+  same stems. **Remix** opens the sampler. These assignments use the controls
   available in Encdr's S5 descriptor. Channel VU writes use an S8-specific
   report, so the bridge does not drive S5 mixer meters.
 - **D2** follows the selected djay deck on its own screen. With two D2s

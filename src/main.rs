@@ -13,6 +13,7 @@ use encdr::{Encdr, EncdrConfig, Event, LedValue};
 use std::{thread, time::Duration};
 
 const HOT_CUE_HOLD: Duration = Duration::from_millis(500);
+const STEM_PAD_MODE: u8 = 4;
 
 fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -95,7 +96,7 @@ fn main() -> Result<()> {
     let mut pending_track_load = std::array::from_fn::<_, 4, _>(|_| None);
     let mut hotcue_feedback = [0_u8; 4];
     let mut scheduled_hot_cues = [[None; 8]; 4];
-    let mut displayed_cue_pads = [None; 2];
+    let mut displayed_pads = [None; 2];
     let mut dismissed_load_warning = [false; 2];
     let mut retry_load_after_pause = [false; 2];
     let mut performer_motion_at = [None; 4];
@@ -147,6 +148,7 @@ fn main() -> Result<()> {
     let mut preview_scrub_sent_at = [None; 2];
     let trace_preview_scrub = std::env::var_os("S8_TRACE_PREVIEW_SCRUB").is_some();
     let mut stem_leds = [[LedValue::Off; 4]; 4];
+    let mut stem_solo_leds = [[false; 4]; 4];
     let trace_channel_b = std::env::var_os("S8_TRACE_CHANNEL_B").is_some();
     let trace_crossfader = std::env::var_os("S8_TRACE_CROSSFADER").is_some();
     let mut last_crossfader_cc = None;
@@ -188,7 +190,7 @@ fn main() -> Result<()> {
                 touchstrip_led_positions = [None; 2];
                 browser_exit_leds = [None; 2];
                 sort_leds = [None; 2];
-                displayed_cue_pads = [None; 2];
+                displayed_pads = [None; 2];
                 if controller == Controller::S8 && std::env::var_os("S8_VU_STARTUP_CAPTURE").is_some() {
                     encdr.set_led(device, "mixer_startup_capture", LedValue::Single(1));
                 }
@@ -367,7 +369,7 @@ fn main() -> Result<()> {
                     if let Some((side, selected)) = controller.deck_selection(name, ui.active_decks, side) {
                         if pressed && ui.active_decks[side] != selected {
                             ui.active_decks[side] = selected;
-                            displayed_cue_pads[side] = None;
+                            displayed_pads[side] = None;
                             let active = ui.active_decks[side];
                             ui.browser_screens[side] = false;
                             ui.load_warnings[side] = false;
@@ -730,8 +732,8 @@ fn main() -> Result<()> {
                             }
                             cc @ 78..=81 if pressed => {
                                 let active = ui.active_decks[deck];
-                                pad_mode[active] = cc - 78;
-                                displayed_cue_pads[deck] = None;
+                                pad_mode[active] = selected_pad_mode(controller, cc, shift[deck]);
+                                displayed_pads[deck] = None;
                                 if has_control {
                                     update_pad_mode_leds(
                                         &encdr,
@@ -756,6 +758,13 @@ fn main() -> Result<()> {
                                 }
                                 message[1] = match pad_mode[active] {
                                     0 => cc,
+                                    STEM_PAD_MODE if cc < 12 => 64 + (cc - 8),
+                                    STEM_PAD_MODE => {
+                                        let solo = vec![0xbe, 32 + active as u8 * 4 + cc - 12, 127];
+                                        held_deck_buttons.insert(name, solo.clone());
+                                        let _ = tx.send(solo);
+                                        continue;
+                                    }
                                     mode => 88 + (mode - 1) * 8 + (cc - 8),
                                 };
                             }
@@ -1002,6 +1011,9 @@ fn main() -> Result<()> {
                     if visible {
                         encdr.set_led_in_group(devices[side], controller.deck_led_group(side), name, value);
                     }
+                }
+                midi::Feedback::StemSolo { deck, stem, enabled } => {
+                    stem_solo_leds[deck][stem] = enabled;
                 }
                 midi::Feedback::HotCue { deck, pad, active } => {
                     let bit = 1 << pad;
@@ -1272,7 +1284,7 @@ fn main() -> Result<()> {
                 let device = devices[index];
                 let deck = &ui.decks[active];
                 let group = controller.deck_led_group(index);
-                if pad_mode[active] == 0 {
+                let pads = if pad_mode[active] == 0 {
                     let mut flashing_off = 0;
                     let mut flashing = 0;
                     for (pad, pending) in scheduled_hot_cues[active].iter_mut().enumerate() {
@@ -1288,15 +1300,20 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    let pads = cue_pad_values(deck, hotcue_feedback[active] | flashing, flashing_off);
-                    if displayed_cue_pads[index] != Some((active, pads)) {
-                        displayed_cue_pads[index] = Some((active, pads));
+                    Some(cue_pad_values(deck, hotcue_feedback[active] | flashing, flashing_off))
+                } else if pad_mode[active] == STEM_PAD_MODE {
+                    Some(stem_pad_values(stem_leds[active], stem_solo_leds[active]))
+                } else {
+                    None
+                };
+                let displayed = pads.map(|values| (active, values));
+                if displayed_pads[index] != displayed {
+                    displayed_pads[index] = displayed;
+                    if let Some(pads) = pads {
                         for (pad, value) in pads.into_iter().enumerate() {
                             encdr.set_led_in_group(device, group, &format!("pad_{}", pad + 1), value);
                         }
                     }
-                } else {
-                    displayed_cue_pads[index] = None;
                 }
                 let browsing = ui.browser_screens[index];
                 if !browsing {
@@ -1759,6 +1776,37 @@ fn update_deck_layer_led(encdr: &Encdr, device: encdr::core::event::DeviceId, co
     }
 }
 
+fn selected_pad_mode(controller: Controller, button: u8, shift: bool) -> u8 {
+    if controller == Controller::S5 && button == 81 && shift {
+        STEM_PAD_MODE
+    } else {
+        button - 78
+    }
+}
+
+fn stem_pad_values(stems: [LedValue; 4], solos: [bool; 4]) -> [LedValue; 8] {
+    std::array::from_fn(|pad| {
+        if pad < 4 {
+            let level = if stems[pad] == LedValue::Off { 24 } else { 255 };
+            LedValue::Rgb { r: 0, g: level, b: level }
+        } else {
+            let level = if solos[pad - 4] { 255 } else { 24 };
+            LedValue::Rgb { r: level, g: level / 2, b: 0 }
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn s5_shift_remix_enables_stems_and_keeps_plain_remix() {
+    assert_eq!(selected_pad_mode(Controller::S5, 81, false), 3);
+    assert_eq!(selected_pad_mode(Controller::S5, 81, true), STEM_PAD_MODE);
+    assert_eq!(selected_pad_mode(Controller::S8, 81, true), 3);
+    let pads = stem_pad_values([LedValue::Off; 4], [false, false, true, false]);
+    assert_eq!(pads[6], LedValue::Rgb { r: 255, g: 127, b: 0 });
+    assert_eq!(pads[5], LedValue::Rgb { r: 24, g: 12, b: 0 });
+}
+
 fn update_pad_mode_leds(
     encdr: &Encdr,
     device: encdr::core::event::DeviceId,
@@ -1769,14 +1817,14 @@ fn update_pad_mode_leds(
         .into_iter()
         .enumerate()
     {
-        let value = if index == usize::from(mode) {
+        let value = if index == usize::from(mode.min(3)) {
             LedValue::Bright
         } else {
             LedValue::Dim
         };
         encdr.set_led_in_group(device, group, name, value);
     }
-    if mode != 0 {
+    if (1..=3).contains(&mode) {
         let color = match mode {
             1 => LedValue::Rgb { r: 0, g: 0, b: 64 }, // Auto Loop
             2 => LedValue::Rgb {

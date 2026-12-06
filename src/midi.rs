@@ -28,6 +28,7 @@ pub enum Feedback {
     Performer { deck: usize, update: crate::performer::Update },
     HotCue { deck: usize, pad: u8, active: bool },
     ScheduledHotCue { deck: usize, pad: usize, active: bool },
+    StemSolo { deck: usize, stem: usize, enabled: bool },
     Artwork { index: u32, bytes: Arc<Vec<u8>> },
     MixerCue { channel: usize, enabled: bool },
     MixerFilter { channel: usize, enabled: bool },
@@ -361,6 +362,14 @@ fn decode_feedback(bytes: &[u8]) -> Option<Feedback> {
     let value = bytes[2];
     let cc = bytes[1];
     let deck = usize::from(channel);
+    if status == 0xb0 && channel == 14 && (32..48).contains(&cc) {
+        let index = usize::from(cc - 32);
+        return Some(Feedback::StemSolo {
+            deck: index / 4,
+            stem: index % 4,
+            enabled: value != 0,
+        });
+    }
     if status == 0xB0 && channel == 15 && (48..80).contains(&cc) {
         let index = usize::from(cc - 48);
         return Some(Feedback::ScheduledHotCue {
@@ -416,6 +425,13 @@ fn decode_feedback(bytes: &[u8]) -> Option<Feedback> {
 #[cfg(test)]
 mod feedback_tests {
     use super::*;
+
+    #[test]
+    fn stem_solo_feedback_routes_to_the_correct_deck_and_stem() {
+        assert!(matches!(decode_feedback(&[0xbe, 47, 127]), Some(Feedback::StemSolo {
+            deck: 3, stem: 3, enabled: true,
+        })));
+    }
 
     #[test]
     fn headphone_cue_and_filter_use_distinct_midi_channels() {
