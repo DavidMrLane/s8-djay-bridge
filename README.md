@@ -14,7 +14,7 @@ Have a **Traktor Kontrol S5** or **one or two Kontrol D2s** and run djay Pro on 
 
 Check out `test/kontrol-s5-d2`, then follow the MIDI mapping and build instructions below. If you have two D2s, plug both in before starting the bridge.
 
-- **S5** — Check that both screens update. Try the Browse and Loop controls listed below, the transport and pads, and the mixer controls and button LEDs. S5 channel VU LEDs are outside the scope of this test.
+- **S5** — Check that both screens update. Try the Browse and Loop controls listed below, the transport and pads, and the mixer controls and button LEDs. Check that Remix opens the sampler and Shift + Remix opens Stems. Verify the mute and solo pads on each deck layer. S5 channel VU LEDs are outside the scope of this test.
 - **One D2** — Check that the screen, controls, and pad LEDs follow the selected deck as you cycle through A–D.
 - **Two D2s** — Check that the left unit controls A/C and the right unit controls B/D. Try switching decks, browsing, and loading on each side. If the units come up swapped, try `S8_SWAP_D2_SIDES=1` and let us know.
 
@@ -67,7 +67,8 @@ verified on physical units.
   Turn the first knob in a track list to sort and use the top-left screen
   button to change the direction. **Shift + Remix** opens Stems mode.
   Pads 1–4 toggle Vocal, Harmonic, Bass, and Drums, and pads 5–8 solo those
-  same stems. **Remix** opens the sampler. These assignments use the controls
+  same stems. **Remix** opens the sampler. Reimport the MIDI mapping from this
+  branch to enable the solo pads. These assignments use the controls
   available in Encdr's S5 descriptor. Channel VU writes use an S8-specific
   report, so the bridge does not drive S5 mixer meters.
 - **D2** follows the selected djay deck on its own screen. With two D2s
