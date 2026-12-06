@@ -1,3 +1,4 @@
+mod controller;
 mod mapping;
 mod midi;
 mod performer;
@@ -7,6 +8,7 @@ mod track_comments;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, unbounded};
+use controller::Controller;
 use encdr::{Encdr, EncdrConfig, Event, LedValue};
 use std::{thread, time::Duration};
 
@@ -41,15 +43,34 @@ fn main() -> Result<()> {
 
     let mut encdr = Encdr::new(EncdrConfig {
         descriptor_dirs: vec![format!("{}/descriptors", env!("CARGO_MANIFEST_DIR"))],
+        supported_controllers: Some(Controller::filter()),
         ..EncdrConfig::default()
     })
     .context("initializing encdr")?;
-    let device = encdr
-        .wait_for_controller("NI Kontrol S8")
-        .context("waiting for Traktor Kontrol S8")?;
-    let mut views = skia_screen::ScreenState::create_views(&encdr, device)
+    let mut device = encdr
+        .wait_for_controller(Controller::filter())
+        .context("waiting for a Kontrol S8, S5, or D2")?;
+    let mut controller = Controller::from_device(device);
+    let mut devices = [device; 2];
+    if controller == Controller::D2 {
+        encdr.scan().context("checking for a second Kontrol D2")?;
+        let mut d2s: Vec<_> = encdr.connected_devices().into_iter()
+            .filter(|id| id.vendor_id() == 0x17cc && id.product_id() == 0x1400)
+            .collect();
+        d2s.sort_by_key(|id| id.to_string());
+        if let [left, right, ..] = d2s.as_slice() {
+            devices = [*left, *right];
+            if std::env::var_os("S8_SWAP_D2_SIDES").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                devices.swap(0, 1);
+            }
+            device = devices[0];
+            controller = Controller::D2Pair;
+        }
+    }
+    let screen_count = controller.screen_count();
+    let mut views = skia_screen::ScreenState::create_views(&encdr, devices, controller)
         .map_err(anyhow::Error::msg)
-        .context("creating SkiaDualScreenView S8 screens")?;
+        .context("creating controller screen views")?;
     let events = encdr.events().clone();
     let mut ui = skia_screen::ScreenState::default();
     let (comments_tx, comments_rx) = bounded(1);
@@ -117,6 +138,7 @@ fn main() -> Result<()> {
     let mut sort_knob_touched = [false; 2];
     let mut sort_menu_until = [None; 2];
     let mut sort_knob_delta = [0.0_f32; 2];
+    let mut s5_encoder_delta = [0.0_f32; 4];
     let mut sort_leds = [None; 2];
     let mut sort_refresh = false;
     let mut pending_folder_entry: Option<(usize, u32, std::time::Instant)> = None;
@@ -131,7 +153,10 @@ fn main() -> Result<()> {
     let mut last_channel_b_trace = None;
     let mut channel_b_peak = 0;
     let mut channel_b_samples = 0;
-    eprintln!("Connected to S8 ({device:?}); MIDI ports are active.");
+    eprintln!("Connected to {} ({device:?}); MIDI ports are active.", controller.name());
+    if controller == Controller::D2Pair {
+        eprintln!("D2 left A/C: {}. D2 right B/D: {}.", devices[0], devices[1]);
+    }
 
     loop {
         let tick_started = std::time::Instant::now();
@@ -139,20 +164,23 @@ fn main() -> Result<()> {
         if let Ok(comments) = comments_rx.try_recv() {
             ui.track_comments = comments;
         }
-        let has_control = encdr.has_control(device);
-        if last_control != Some(has_control) {
-            eprintln!("Encdr S8 control ownership: {has_control}");
-            if !has_control {
-                shift = [false; 2];
-                bpm_steps = [None; 2];
-                shifted_hot_cues.clear();
+        let side_control = devices.map(|id| encdr.has_control(id));
+        let has_control = side_control[0] || side_control[1];
+        if last_control != Some(side_control) {
+            eprintln!("Encdr {} control ownership: {side_control:?}", controller.name());
+            for side in 0..screen_count {
+                if !side_control[side] {
+                    shift[side] = false;
+                    bpm_steps[side] = None;
+                    shifted_hot_cues.retain(|_, (_, held_side, _)| *held_side != side);
+                }
             }
             mixer_mode_pressed = [false; 4];
             shifted_filter_pressed = [false; 4];
             dismissed_load_warning = [false; 2];
             retry_load_after_pause = [false; 2];
             if has_control {
-                if !mixer_mode_initialized {
+                if controller == Controller::S8 && !mixer_mode_initialized {
                     encdr.set_led(device, "mixer_software_channels", LedValue::Bright);
                     mixer_mode_initialized = true;
                 }
@@ -161,7 +189,7 @@ fn main() -> Result<()> {
                 browser_exit_leds = [None; 2];
                 sort_leds = [None; 2];
                 displayed_cue_pads = [None; 2];
-                if std::env::var_os("S8_VU_STARTUP_CAPTURE").is_some() {
+                if controller == Controller::S8 && std::env::var_os("S8_VU_STARTUP_CAPTURE").is_some() {
                     encdr.set_led(device, "mixer_startup_capture", LedValue::Single(1));
                 }
                 // The per-channel mode report enables the meters. The global
@@ -173,14 +201,14 @@ fn main() -> Result<()> {
                         encdr.reassert_led(device, name, value);
                     }
                 }
-                for (index, &active) in ui.active_decks.iter().enumerate() {
-                    update_pad_mode_leds(&encdr, device, index, pad_mode[active]);
-                    let group = if index == 0 {
-                        "left_deck"
-                    } else {
-                        "right_deck"
-                    };
-                    update_deck_layer_led(&encdr, device, index, active);
+                for (index, &active) in ui.active_decks[..screen_count].iter().enumerate() {
+                    if !side_control[index] {
+                        continue;
+                    }
+                    let device = devices[index];
+                    let group = controller.deck_led_group(index);
+                    update_pad_mode_leds(&encdr, device, group, pad_mode[active]);
+                    update_deck_layer_led(&encdr, device, controller, index, active);
                     encdr.set_led_in_group(
                         device,
                         group,
@@ -193,9 +221,14 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            last_control = Some(has_control);
+            last_control = Some(side_control);
         }
         while let Ok(event) = events.try_recv() {
+            let device = event.device_id();
+            let Some(side) = devices[..screen_count].iter().position(|&id| id == device) else {
+                continue;
+            };
+            let has_control = side_control[side];
             // Reconcile Shift from its report byte if encdr missed the button
             // edge. Other controls share the byte, so mask off their bits.
             let event = match event {
@@ -211,10 +244,19 @@ fn main() -> Result<()> {
                     let name = if side == 0 { "left_shift" } else { "right_shift" };
                     Event::Button { device, name, pressed }
                 }
+                Event::EncoderFine { device, name, delta } if controller == Controller::S5
+                    && let Some((index, name)) = controller::s5_navigation_encoder(name) =>
+                {
+                    let Some(delta) = controller::coarse_encoder_steps(&mut s5_encoder_delta[index], delta) else {
+                        continue;
+                    };
+                    Event::Encoder { device, name, delta }
+                }
                 event => event,
             };
             match event {
                 Event::Slider { name, value, .. } => {
+                    let name = controller.input_name(name, side);
                     if mixer_channel_index(name, "mixer_")
                         .is_some_and(|channel| !mixer_software[channel])
                     {
@@ -270,8 +312,15 @@ fn main() -> Result<()> {
                             }
                         }
                     } else if let Some(mut message) = mapping::slider_message(&name, value) {
+                        if controller == Controller::S5 && name == "crossfader" {
+                            message[2] = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
+                        }
                         if name.starts_with("left_") || name.starts_with("right_") {
-                            message[0] = 0xb0 | ui.active_decks[usize::from(message[0] & 1)] as u8;
+                            let active = ui.active_decks[usize::from(message[0] & 1)] as u8;
+                            message[0] = 0xb0 | active;
+                            if controller == Controller::D2 && name.starts_with("left_fader_") && active % 2 == 1 {
+                                message[1] += 4;
+                            }
                         }
                         if trace_crossfader && name == "crossfader"
                             && last_crossfader_cc != Some(message[2])
@@ -288,10 +337,10 @@ fn main() -> Result<()> {
                         let _ = tx.send(message);
                     }
                 }
-                Event::Touch { name, touched, .. } => match name {
+                Event::Touch { name, touched, .. } => match controller.input_name(name, side) {
                     "left_loop_touch" => loop_touched[0] = touched,
                     "right_loop_touch" => loop_touched[1] = touched,
-                    "left_screen_encoder_touch_1" | "right_screen_encoder_touch_1" => {
+                    name @ ("left_screen_encoder_touch_1" | "right_screen_encoder_touch_1") => {
                         let side = usize::from(name == "right_screen_encoder_touch_1");
                         sort_knob_touched[side] = touched;
                         if ui.browser_screens[side] && ui.has_track_list() {
@@ -302,13 +351,22 @@ fn main() -> Result<()> {
                     _ => {}
                 },
                 Event::Button { name, pressed, .. } => {
-                    if let Some(side) = match name {
-                        "left_deck" => Some(0),
-                        "right_deck" => Some(1),
-                        _ => None,
-                    } {
-                        if pressed {
-                            ui.active_decks[side] ^= 2;
+                    let name = controller.input_name(name, side);
+                    let name = if controller == Controller::S5 {
+                        // Release a held loop button on its original action,
+                        // even if the screen switched to Browse in between.
+                        let deck_view_button = controller::s5_navigation_button(name, [false; 2]);
+                        if !pressed && held_deck_buttons.contains_key(deck_view_button) {
+                            deck_view_button
+                        } else {
+                            controller::s5_navigation_button(name, ui.browser_screens)
+                        }
+                    } else {
+                        name
+                    };
+                    if let Some((side, selected)) = controller.deck_selection(name, ui.active_decks, side) {
+                        if pressed && ui.active_decks[side] != selected {
+                            ui.active_decks[side] = selected;
                             displayed_cue_pads[side] = None;
                             let active = ui.active_decks[side];
                             ui.browser_screens[side] = false;
@@ -321,13 +379,13 @@ fn main() -> Result<()> {
                             touchstrip_led_positions[side] = None;
                             browser_exit_leds[side] = None;
                             if has_control {
-                                let group = deck_led_group(side);
-                                update_deck_layer_led(&encdr, device, side, active);
+                                let group = controller.deck_led_group(side);
+                                update_deck_layer_led(&encdr, device, controller, side, active);
                                 for name in ["play", "cue", "sync_green", "flux", "fx_2", "fx_3", "fx_4"] {
                                     let default = if name.starts_with("fx_") { LedValue::Dim } else { LedValue::Off };
                                     encdr.set_led_in_group(device, group, name, deck_leds[active].get(name).copied().unwrap_or(default));
                                 }
-                                update_pad_mode_leds(&encdr, device, side, pad_mode[active]);
+                                update_pad_mode_leds(&encdr, device, group, pad_mode[active]);
                             }
                         }
                         continue;
@@ -349,7 +407,7 @@ fn main() -> Result<()> {
                     }
                     if !pressed && let Some(mut message) = held_deck_buttons.remove(name) {
                         if message[1] == 122 {
-                            browse_press_cc[usize::from(message[0] & 1)] = None;
+                            browse_press_cc[usize::from(name.starts_with("right_"))] = None;
                         }
                         message[2] = 0;
                         let _ = tx.send(message);
@@ -428,6 +486,9 @@ fn main() -> Result<()> {
                         _ => None,
                     };
                     if let Some((channel, mode_led)) = mixer_channel {
+                        if controller != Controller::S8 {
+                            continue;
+                        }
                         let was_pressed = mixer_mode_pressed[channel];
                         mixer_mode_pressed[channel] = pressed && has_control;
                         if was_pressed && !pressed && has_control {
@@ -467,8 +528,8 @@ fn main() -> Result<()> {
                         continue;
                     }
                     let shift_button = match name {
-                        "left_shift" => Some((0, "left_deck")),
-                        "right_shift" => Some((1, "right_deck")),
+                        "left_shift" => Some((0, controller.deck_led_group(0))),
+                        "right_shift" => Some((1, controller.deck_led_group(1))),
                         _ => None,
                     };
                     if let Some((index, group)) = shift_button {
@@ -675,7 +736,7 @@ fn main() -> Result<()> {
                                     update_pad_mode_leds(
                                         &encdr,
                                         device,
-                                        deck,
+                                        controller.deck_led_group(deck),
                                         pad_mode[active],
                                     );
                                 }
@@ -712,6 +773,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Event::Encoder { name, delta, .. } => {
+                    let name = controller.input_name(name, side);
                     let loop_deck = match name {
                         "loop_encoder_left" => Some(0),
                         "loop_encoder_right" => Some(1),
@@ -786,7 +848,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Event::EncoderFine { name, delta, .. } => {
-                    if let Some(mut message) = mapping::encoder_fine_message(&name, delta) {
+                    if let Some(mut message) = mapping::encoder_fine_message(controller.input_name(name, side), delta) {
                         let deck = usize::from(message[0] & 0x0f);
                         if ui.browser_screens[deck] {
                             if message[1] == 72 && (ui.has_track_list() || ui.browser_sort_menu[deck]) {
@@ -898,7 +960,7 @@ fn main() -> Result<()> {
                 midi::Feedback::MixerFilter { channel, enabled } => {
                     // The S8 feature report selects active or idle, with the
                     // firmware supplying the dim idle brightness.
-                    let value = if enabled { LedValue::Bright } else { LedValue::Off };
+                    let value = if enabled { LedValue::Bright } else if controller == Controller::S5 { LedValue::Dim } else { LedValue::Off };
                     mixer_filter_leds[channel] = Some(value);
                     if has_control && mixer_software[channel] {
                         encdr.reassert_led(device, MIXER_FILTERS[channel], value);
@@ -916,7 +978,7 @@ fn main() -> Result<()> {
                     }
                 }
                 midi::Feedback::Led { deck, name, value } => {
-                    let side = deck % 2;
+                    let side = controller.deck_side(deck);
                     let visible = ui.active_decks[side] == deck;
                     if name == "play" {
                         deck_playing[deck] = !matches!(value, LedValue::Off);
@@ -938,7 +1000,7 @@ fn main() -> Result<()> {
                         }
                     }
                     if visible {
-                        encdr.set_led_in_group(device, deck_led_group(side), name, value);
+                        encdr.set_led_in_group(devices[side], controller.deck_led_group(side), name, value);
                     }
                 }
                 midi::Feedback::HotCue { deck, pad, active } => {
@@ -974,7 +1036,7 @@ fn main() -> Result<()> {
                                 ..Default::default()
                             };
                         }
-                        let side = deck % 2;
+                        let side = controller.deck_side(deck);
                         if ui.active_decks[side] == deck {
                             ui.browser_screens[side] = false;
                             ui.load_warnings[side] = false;
@@ -1024,7 +1086,7 @@ fn main() -> Result<()> {
                     if index >= ui.decks.len() {
                         continue;
                     }
-                    let side = index % 2;
+                    let side = controller.deck_side(index);
                     let visible = ui.active_decks[side] == index;
                     for &cue in &ui.decks[index].cues {
                         if cue < 8 && !deck.cues.contains(&cue) {
@@ -1203,13 +1265,13 @@ fn main() -> Result<()> {
         }
 
         if has_control {
-            for (index, &active) in ui.active_decks.iter().enumerate() {
+            for (index, &active) in ui.active_decks[..screen_count].iter().enumerate() {
+                if !side_control[index] {
+                    continue;
+                }
+                let device = devices[index];
                 let deck = &ui.decks[active];
-                let group = if index == 0 {
-                    "left_deck"
-                } else {
-                    "right_deck"
-                };
+                let group = controller.deck_led_group(index);
                 if pad_mode[active] == 0 {
                     let mut flashing_off = 0;
                     let mut flashing = 0;
@@ -1259,7 +1321,9 @@ fn main() -> Result<()> {
                     for name in ["screen_left_2", "screen_left_3", "screen_right_2", "screen_right_3"] {
                         encdr.set_led_in_group(device, group, name, deck_button_value);
                     }
-                    for (stem, name) in ["on_1", "on_2", "on_3", "on_4"].into_iter().enumerate() {
+                    for (stem, name) in ["on_1", "on_2", "on_3", "on_4"].into_iter().enumerate()
+                        .filter(|_| controller != Controller::S5)
+                    {
                         let value = if browsing {
                             if stem == 3 {
                                 LedValue::Bright
@@ -1271,13 +1335,19 @@ fn main() -> Result<()> {
                         };
                         encdr.set_led_in_group(device, group, name, value);
                     }
+                    if controller == Controller::S5 {
+                        for name in ["screen_left_4", "screen_right_4"] {
+                            encdr.set_led_in_group(device, group, name, LedValue::Bright);
+                        }
+                    }
                     sort_leds[index] = None;
                 }
                 let sort_open = ui.browser_sort_menu[index];
                 if browsing && sort_leds[index] != Some(sort_open) {
                     sort_leds[index] = Some(sort_open);
                     let value = if sort_open { LedValue::Bright } else { LedValue::Off };
-                    encdr.set_led_in_group(device, group, "on_1", value);
+                    let led = if controller == Controller::S5 { "screen_left_1" } else { "on_1" };
+                    encdr.set_led_in_group(device, group, led, value);
                 }
                 let strip = &touch_strips[index];
                 let needle_drop = strip.touched && strip.needle_drop;
@@ -1375,7 +1445,7 @@ fn main() -> Result<()> {
         }
 
         // The hardware-confirmed replay waits after enabling mixer mode.
-        if has_control && mixer_dirty && std::time::Instant::now() >= mixer_ready_at {
+        if controller == Controller::S8 && has_control && mixer_dirty && std::time::Instant::now() >= mixer_ready_at {
             let mut payload = mixer_vu_payload;
             for (deck, software) in mixer_software.iter().enumerate() {
                 if !software {
@@ -1393,16 +1463,16 @@ fn main() -> Result<()> {
 
         // Avoid queuing stale selection highlights behind the frame being sent.
         let backlog_limit = usize::from(!ui.browser_screens.contains(&true));
-        if encdr.screen_backlog(device) <= backlog_limit {
+        if devices[..screen_count].iter().any(|&id| encdr.screen_backlog(id) <= backlog_limit) {
             for index in 0..2 {
                 ui.loop_overlays[index] = !shift[index]
                     && (loop_touched[index]
                         || loop_adjusted_at[index]
                             .is_some_and(|time| time.elapsed() < Duration::from_millis(850)));
             }
-            ui.draw(&mut views, &encdr)
+            ui.draw(&mut views, &encdr, backlog_limit)
                 .map_err(anyhow::Error::msg)
-                .context("drawing S8 screens with SkiaDualScreenView")?;
+                .context("drawing controller screens")?;
             if ui.browser_screens.contains(&true) {
                 let highlight = ui.browser_highlight();
                 let frame = (ui.library.selected, highlight);
@@ -1676,12 +1746,13 @@ fn update_mixer_vu_payload(payload: &mut [u8; 73], deck: u8, value: u8) {
     payload[72] = 0x7f;
 }
 
-fn deck_led_group(side: usize) -> &'static str {
-    ["left_deck", "right_deck"][side]
-}
-
-fn update_deck_layer_led(encdr: &Encdr, device: encdr::core::event::DeviceId, side: usize, active: usize) {
-    let group = deck_led_group(side);
+fn update_deck_layer_led(encdr: &Encdr, device: encdr::core::event::DeviceId, controller: Controller, side: usize, active: usize) {
+    let group = controller.deck_led_group(side);
+    if controller.is_d2() {
+        for (deck, name) in ["deck_a", "deck_b", "deck_c", "deck_d"].into_iter().enumerate() {
+            encdr.set_led_in_group(device, group, name, if deck == active { LedValue::Bright } else { LedValue::Off });
+        }
+    }
     for (alternate, name) in ["deck_white", "deck_blue"].into_iter().enumerate() {
         let value = if alternate == active / 2 { LedValue::Bright } else { LedValue::Off };
         encdr.set_led_in_group(device, group, name, value);
@@ -1691,14 +1762,9 @@ fn update_deck_layer_led(encdr: &Encdr, device: encdr::core::event::DeviceId, si
 fn update_pad_mode_leds(
     encdr: &Encdr,
     device: encdr::core::event::DeviceId,
-    deck_index: usize,
+    group: &str,
     mode: u8,
 ) {
-    let group = if deck_index == 0 {
-        "left_deck"
-    } else {
-        "right_deck"
-    };
     for (index, name) in ["hotcue_blue", "loop_blue", "freeze_blue", "remix_white"]
         .into_iter()
         .enumerate()

@@ -1,9 +1,9 @@
-use crate::performer;
+use crate::{controller::Controller, performer};
 use crate::telemetry::{DeckUpdate, LibrarySnapshot, LibrarySort, LibraryUpdate};
 use crate::track_comments::TrackComments;
 use encdr_skia::{
     Canvas, Color, Data, Font, FontMgr, FontStyle, Image, Paint, PaintStyle, PathBuilder, Rect,
-    RuntimeEffect, SkiaDualScreenView, SkiaGpuContext, Typeface,
+    RuntimeEffect, SkiaDualScreenView, SkiaGpuContext, SkiaScreenView, Typeface,
 };
 use std::{collections::HashMap, sync::{Arc, OnceLock}};
 use std::time::{Duration, Instant};
@@ -49,8 +49,10 @@ pub struct ScreenState {
     pub track_comments: TrackComments,
 }
 
-pub struct ScreenPair {
-    view: SkiaDualScreenView,
+pub enum ControllerScreens {
+    Dual(SkiaDualScreenView),
+    Single(SkiaScreenView),
+    Pair(SkiaScreenView, SkiaScreenView),
 }
 
 impl Default for ScreenState {
@@ -316,19 +318,26 @@ impl ScreenState {
 
     pub fn create_views(
         encdr: &encdr::Encdr,
-        device: encdr::core::event::DeviceId,
-    ) -> Result<ScreenPair, String> {
-        Ok(ScreenPair {
-            view: SkiaDualScreenView::for_device(encdr, device)?,
-        })
+        devices: [encdr::core::event::DeviceId; 2],
+        controller: Controller,
+    ) -> Result<ControllerScreens, String> {
+        match controller {
+            Controller::S8 | Controller::S5 => SkiaDualScreenView::for_device(encdr, devices[0]).map(ControllerScreens::Dual),
+            Controller::D2 => SkiaScreenView::for_device(encdr, devices[0]).map(ControllerScreens::Single),
+            Controller::D2Pair => Ok(ControllerScreens::Pair(
+                SkiaScreenView::for_device(encdr, devices[0])?,
+                SkiaScreenView::for_device(encdr, devices[1])?,
+            )),
+        }
     }
 
-    pub fn draw(&self, views: &mut ScreenPair, encdr: &encdr::Encdr) -> Result<(), String> {
+    pub fn draw(&self, views: &mut ControllerScreens, encdr: &encdr::Encdr, backlog_limit: usize) -> Result<(), String> {
         let highlighted_row = self.browser_highlight();
-        views.view.draw(encdr, |canvas| {
+        let render = |canvas: &Canvas, first: usize, count: usize| {
             canvas.clear(Color::from_rgb(8, 11, 14));
-            for i in 0..2 {
-                let x = i as f32 * SCREEN_W;
+            for position in 0..count {
+                let i = first + position;
+                let x = position as f32 * SCREEN_W;
                 canvas.save();
                 canvas.translate((x, 0.0));
                 canvas.clip_rect(Rect::from_wh(SCREEN_W, SCREEN_H), None, None);
@@ -396,7 +405,20 @@ impl ScreenState {
                 }
                 canvas.restore();
             }
-        })
+        };
+        match views {
+            ControllerScreens::Dual(view) => view.draw(encdr, |canvas| render(canvas, 0, 2)),
+            ControllerScreens::Single(view) => view.draw(encdr, |canvas| render(canvas, 0, 1)),
+            ControllerScreens::Pair(left, right) => {
+                if encdr.screen_backlog(left.device_id()) <= backlog_limit {
+                    left.draw(encdr, |canvas| render(canvas, 0, 1))?;
+                }
+                if encdr.screen_backlog(right.device_id()) <= backlog_limit {
+                    right.draw(encdr, |canvas| render(canvas, 1, 1))?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 

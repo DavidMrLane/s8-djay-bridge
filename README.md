@@ -41,6 +41,27 @@ Encdr Skia finds MoltenVK automatically in the standard Homebrew locations.
 Look for `Skia GPU acceleration initialized successfully via Vulkan` at startup.
 If GPU initialization fails, the bridge falls back to CPU rendering.
 
+### Experimental Kontrol S5 and D2 support
+
+The bridge supports one Kontrol S8, one S5, or up to two D2s. Run it the same
+way for all three and select the **Kontrol S8 Bridge** MIDI mapping in djay.
+S5 and D2 support uses Encdr's bundled hardware descriptors and has yet to be
+verified on physical units.
+
+- **S5** uses both screens and the usual A/C and B/D deck layers. Turn the
+  second knob under either screen to browse and press the bottom-left screen
+  button to select. The third knob adjusts loop length. The bottom-right
+  screen button toggles loops in deck view and starts preview in Browse.
+  Turn the first knob in a track list to sort and use the top-left screen
+  button to change the direction. These assignments use the controls
+  available in Encdr's S5 descriptor. Channel VU writes use an S8-specific
+  report, so the bridge does not drive S5 mixer meters.
+- **D2** follows the selected djay deck on its own screen. With two D2s
+  connected at startup, the left unit controls A/C and the right unit B/D.
+  The Deck button toggles between the two decks on that unit. With one D2 it
+  cycles A–D. If the units are assigned to the wrong sides, start the bridge
+  with `S8_SWAP_D2_SIDES=1`. Set up audio output separately in djay.
+
 ### Experimental four-deck display telemetry
 
 djay's SYSTEM ONE SysEx display feed supplies telemetry for decks A and B only.
@@ -57,7 +78,7 @@ has sometimes supplied no complete overview for C and D. In that case, the
 bridge builds a partial overview from the tiles it receives, so sections can
 remain blank until you play or seek through them.
 
-The app initializes its MIDI ports before waiting for a connected S8. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
+The app initializes its MIDI ports before waiting for a connected controller. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
 
 ### Browser limitations
 
