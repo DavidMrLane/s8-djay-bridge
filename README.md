@@ -8,6 +8,18 @@ Use the Traktor Kontrol S8 with djay Pro on macOS. Mix with the S8’s hardware 
 
 **Connection warning:** starting the bridge unloads the decks and/or changes djay's audio routing, including during passive connection. Start with empty decks and verify routing before a set. The app refuses to create the RANE endpoints if a matching SYSTEM ONE endpoint is already present.
 
+## S5 and D2 hardware testers wanted
+
+Have a **Traktor Kontrol S5** or **one or two Kontrol D2s** and run djay Pro on macOS? Please try this branch. The automated tests pass, and we need reports from physical units.
+
+Check out `test/kontrol-s5-d2`, then follow the MIDI mapping and build instructions below. If you have two D2s, plug both in before starting the bridge.
+
+- **S5** — Check that both screens update. Try the Browse and Loop controls listed below, the transport and pads, and the mixer controls and button LEDs. S5 channel VU LEDs are outside the scope of this test.
+- **One D2** — Check that the screen, controls, and pad LEDs follow the selected deck as you cycle through A–D.
+- **Two D2s** — Check that the left unit controls A/C and the right unit controls B/D. Try switching decks, browsing, and loading on each side. If the units come up swapped, try `S8_SWAP_D2_SIDES=1` and let us know.
+
+Please report what works and what doesn’t. Include your controller setup, macOS and djay Pro versions, and the steps to reproduce any issues. Startup logs are helpful if a controller or screen doesn’t connect. [Report hardware test results](https://github.com/DavidMrLane/s8-djay-bridge/issues/new)
+
 ## Install the djay MIDI mapping
 
 Double-click `profiles/Kontrol S8 Bridge.djayMidiMapping` in Finder to add it
