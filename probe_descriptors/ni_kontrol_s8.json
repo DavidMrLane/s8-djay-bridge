@@ -1,0 +1,121 @@
+{
+  "name": "NI Kontrol S8",
+  "manufacturer": "Native Instruments",
+  "vendor_id": "0x17cc",
+  "product_id": "0x1370",
+  "interfaces": [
+    {
+      "id": "control",
+      "number": 5,
+      "endpoints": {
+        "in": { "address": "0x84", "type": "interrupt" },
+        "out": { "address": "0x03", "type": "interrupt" }
+      }
+    }
+  ],
+  "input_packets": [],
+  "leds": [
+    {
+      "id": "mixer",
+      "interface": "control",
+      "buffer_size": 308,
+      "prefix_byte": "0x82",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "single", "name": "mixer_snap", "offset": 48 },
+        { "type": "strip", "name": "mixer_vu_probe", "offset": 0, "count": 44 },
+        { "type": "strip", "name": "mixer_control_probe", "offset": 44, "count": 10 },
+        { "type": "strip", "name": "mixer_unknown_probe", "offset": 54, "count": 19 },
+        { "type": "strip", "name": "mixer_vu_absolute_candidate", "offset": 247, "count": 15 }
+      ]
+    },
+    {
+      "id": "mixer_short",
+      "interface": "control",
+      "buffer_size": 73,
+      "prefix_byte": "0x82",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "strip", "name": "mixer_vu_short_probe", "offset": 0, "count": 44 }
+      ]
+    },
+    {
+      "id": "mixer_capture_replay",
+      "interface": "control",
+      "buffer_size": 73,
+      "prefix_byte": "0x82",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "strip", "name": "captured_full_report", "offset": 0, "count": 73 }
+      ]
+    },
+    {
+      "id": "mixer_duplicate_header",
+      "interface": "control",
+      "buffer_size": 308,
+      "prefix": ["0x82", "0x82"],
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "strip", "name": "mixer_vu_dup_header_probe", "offset": 0, "count": 44 }
+      ]
+    },
+    {
+      "id": "mixer_mode",
+      "interface": "control",
+      "buffer_size": 1,
+      "prefix_byte": "0xf3",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "single", "name": "mixer_mode_enable", "offset": 0 }
+      ]
+    },
+    {
+      "id": "left_vu_mode_probe",
+      "interface": "control",
+      "buffer_size": 308,
+      "prefix_byte": "0x80",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "strip", "name": "channel_a_vu_candidate", "offset": 94, "count": 15 }
+      ]
+    },
+    {
+      "id": "right_vu_master_probe",
+      "interface": "control",
+      "buffer_size": 308,
+      "prefix_byte": "0x81",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "single", "name": "snap_address_candidate", "offset": 94 },
+        { "type": "strip", "name": "master_vu_left_candidate", "offset": 36, "count": 9 },
+        { "type": "strip", "name": "master_vu_right_candidate", "offset": 45, "count": 9 },
+        { "type": "strip", "name": "master_vu_left_absolute_candidate", "offset": 154, "count": 9 },
+        { "type": "strip", "name": "master_vu_right_absolute_candidate", "offset": 163, "count": 9 }
+      ]
+    },
+    {
+      "id": "left_deck_probe",
+      "interface": "control",
+      "buffer_size": 118,
+      "prefix_byte": "0x80",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "strip", "name": "deck_fx_probe", "offset": 24, "count": 5 },
+        { "type": "strip", "name": "loop_encoder_probe", "offset": 60, "count": 8 },
+        { "type": "strip", "name": "deck_vu_candidate", "offset": 94, "count": 15 }
+      ]
+    },
+    {
+      "id": "right_deck_probe",
+      "interface": "control",
+      "buffer_size": 118,
+      "prefix_byte": "0x81",
+      "protocol": "linear_8bit",
+      "items": [
+        { "type": "strip", "name": "deck_fx_probe", "offset": 24, "count": 5 },
+        { "type": "strip", "name": "loop_encoder_probe", "offset": 60, "count": 8 },
+        { "type": "strip", "name": "deck_vu_candidate", "offset": 94, "count": 15 }
+      ]
+    }
+  ]
+}

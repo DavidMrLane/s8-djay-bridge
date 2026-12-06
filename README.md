@@ -1,0 +1,138 @@
+# s8-djay-bridge
+
+Use the Traktor Kontrol S8 with djay Pro on macOS. Mix with the S8’s hardware controls and LED feedback, and see live waveforms, track details, and the djay library on its two built-in screens.
+
+## Demo
+
+[![Watch the Traktor Kontrol S8 and djay Pro bridge demo on YouTube](https://i.ytimg.com/vi/pS3GRXySgPM/hqdefault.jpg)](https://youtu.be/pS3GRXySgPM)
+
+**Connection warning:** starting the bridge unloads the decks and/or changes djay's audio routing, including during passive connection. Start with empty decks and verify routing before a set. The app refuses to create the RANE endpoints if a matching SYSTEM ONE endpoint is already present.
+
+## Install the djay MIDI mapping
+
+Double-click `profiles/Kontrol S8 Bridge.djayMidiMapping` in Finder to add it
+to djay, or copy it into `~/Music/djay/MIDI Mappings/`. Then select
+**Kontrol S8 Bridge** in djay Pro’s MIDI mapping settings. The bridge leaves
+your existing mappings untouched.
+
+The [included profile](profiles/Kontrol%20S8%20Bridge.djayMidiMapping) has
+396 control entries and 28 explicit output entries, including assignments
+repeated across decks.
+
+## Build and run
+
+Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and Encdr Skia 0.9.18 from crates.io. Skia draws both 480×272 displays on one canvas.
+
+```sh
+cargo run --release --bin s8-djay-bridge
+```
+
+### Optional GPU rendering on macOS
+
+Install MoltenVK to let Encdr Skia render the S8 displays on the GPU. MoltenVK
+runs Vulkan over Metal. [Homebrew MoltenVK formula](https://formulae.brew.sh/formula/molten-vk)
+
+```sh
+brew install molten-vk
+cargo run --release --bin s8-djay-bridge
+```
+
+Encdr Skia finds MoltenVK automatically in the standard Homebrew locations.
+Look for `Skia GPU acceleration initialized successfully via Vulkan` at startup.
+If GPU initialization fails, the bridge falls back to CPU rendering.
+
+### Experimental four-deck display telemetry
+
+djay's SYSTEM ONE SysEx display feed supplies telemetry for decks A and B only.
+The S8 can control all four djay decks, but the display data for C and D needs
+a separate source. Enable the experimental PERFORMER LCD feed to try waveform,
+tempo, and playhead telemetry on those decks.
+
+```sh
+S8_PERFORMER_DISPLAY=1 cargo run --release --bin s8-djay-bridge
+```
+
+PERFORMER sends detailed waveform tiles around the playhead. In testing, djay
+has sometimes supplied no complete overview for C and D. In that case, the
+bridge builds a partial overview from the tiles it receives, so sections can
+remain blank until you play or seek through them.
+
+The app initializes its MIDI ports before waiting for a connected S8. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
+
+### Browser limitations
+
+The S8 browser mirrors the library data djay sends over SYSTEM ONE MIDI SysEx.
+djay sends the row count, selection, and row contents in separate updates. The
+bridge requests more rows as you scroll, so large folders and playlists can show
+blank rows while those requests are being answered. Selection and folder changes
+can also appear on the desktop before the S8 gets the updates it needs to show
+the new list. The S8 browser's responsiveness depends on that feed.
+
+## Features
+
+### Deck controls
+
+- **Four-deck layers.** In djay's four-deck view, the left Deck button switches between A and C, and the right switches between B and D. Each side's deck controls, pads, display, and deck LEDs follow the selected deck. Mixer strips and VU meters stay assigned to the physical A–D channels.
+- **Transport.** Play/pause, Cue, BPM Sync, and Flux for Slip Mode. Shift + Play sends djay's scheduled play/pause action.
+- **Loop and Move.** Press the Loop encoder to toggle auto-loop, turn it to halve or double the length, or hold Shift and turn it to beat-jump backward or forward.
+- **Tempo and key.** Press the screen-side BPM or Key button, then turn Browse to adjust that value. In BPM mode, hold Shift for larger steps or press Browse to reset tempo.
+- **Touch strips.** Swipe to nudge during playback or scrub with silent seeks while paused. Hold Shift before touching the strip to needle-drop to a position in the track. The strip LEDs show track position. Needle-drop accuracy at both ends of both strips is still listed for verification.
+
+### Performance pads, stems, and effects
+
+| S8 control | djay action |
+| --- | --- |
+| Hotcue | Set or jump to any of eight hotcues. Shift + tap schedules a cue jump. Shift + hold for about half a second deletes the cue. |
+| Loop | Select an auto-loop of ¼, ½, 1, 2, 4, 8, 16, or 32 beats. |
+| Freeze | Trigger the eight slices in djay's Slicer mode. |
+| Remix | Trigger eight sampler slots using djay's configured hold behavior. |
+| Four deck faders and On buttons | Adjust and mute the selected deck's four Neural Mix stems. In Browse, On 1 reverses the sort direction while the sort menu is open, and On 4 toggles track preview. |
+| FX Select and FX 1–4 | FX Select cycles the first effect. FX 1 resets all effects, and FX 2–4 toggle the three effect slots. |
+| Four FX knobs | The first controls dry/wet for all three slots. The other three control the individual effect parameters. |
+
+### Mixer and hardware feedback
+
+- **Four mixer strips.** Channel volume, gain, high/mid/low EQ, filter amount, filter enable, and headphone cue on A–D. Shift + Filter cycles that channel's filter effect. The hardware crossfader controls djay's crossfader.
+- **Software/direct-thru per channel.** Use the mixer deck-assign buttons to change modes. The bridge sets the djay channel volume to zero when switching to direct-thru and restores the last software fader level when switching back.
+- **LED feedback.** Deck layers, Play, Cue, Sync, Flux, headphone cue, filters, effect slots, stem buttons, pad modes, hotcue colours, scheduled-cue flashing, loop length, and touch-strip position.
+- **Channel VU ladders.** The profile and bridge route djay meter feedback to A–D and filter full-scale spikes during track loading. Hardware verification is recorded for A/B. The S8 drives its main output VU LEDs. [Hardware verification notes](TODO.md)
+
+### Deck screens and library
+
+- **Deck information.** Both 480 × 272 screens show artwork, title, artist, elapsed time and duration, musical key, BPM, tempo percentage, and track comments when available from the local djay library.
+- **Waveforms.** Each deck view has a whole-track overview and a scrolling colour detail view with playhead, beat grid, hotcues, temporary cue, and active-loop shading as telemetry supplies them. Use the screen-side zoom buttons to choose a detail window of 3, 6, 12, 24, or 48 seconds. The default is 12 seconds.
+- **Independent Browse views.** Turn or press Browse to open the library on that side, or toggle it with the top-right screen button. Both sides can show the library at once. Scroll through folders and playlists, press Back to go up a level, and press Browse on a track to load it onto that side's selected deck. A successful load returns that screen to its deck view.
+- **Library details, sorting, and preview.** See the current folder or playlist, highlighted row, artwork when available, track counts, and title, artist, BPM, and key. Sort ascending or descending by title, BPM, artist, key, rating, length, year, date added, genre, comment, or track number. Use the fourth screen encoder to scrub the preview.
+- **Load protection.** The S8 warns before loading onto a playing deck. Pause the deck and retry to load the selected track.
+
+### Bridge and display telemetry
+
+- The bridge creates its virtual CoreMIDI ports on a dedicated MIDI thread before waiting for the S8. Hardware events reach that thread through a crossbeam channel.
+- The version-specific SYSTEM ONE feed uses the `Rane SYSTEM ONE Port 2` endpoint identity. The bridge waits for djay's identification packet, sends one peer-identification keepalive, reassembles SysEx fragments, and decodes the protobuf fields used by the displays.
+- Skia renders both screens at up to 60 FPS and skips frame submissions while frames are queued. The optional GPU setup and experimental C/D display feed are described above.
+
+## Acknowledgements
+
+Encdr provides the Kontrol S8 hardware support that this bridge builds on. It
+handles device discovery, parses the S8's HID reports into control events, sends
+LED updates, and delivers frames to both displays. Encdr Skia's
+`SkiaDualScreenView` renders both screens on a shared canvas, with GPU
+acceleration available on macOS through MoltenVK.
+
+Thanks to RufusIbiza and the Encdr contributors for building and maintaining
+this foundation, and for reviewing and incorporating the S8 improvements
+contributed by this project. [Encdr on GitHub](https://github.com/RufusIbiza/Encdr)
+
+Thanks to **kyleawayan**, whose SYSTEM ONE telemetry proof of concept
+provided the missing piece that got this project off the ground. It showed
+how to receive and decode djay Pro's display data, making it possible to
+bring track information and waveforms to the S8. The bridge ports the
+SYSTEM ONE endpoint identity, keepalive framing, SysEx fragment layout,
+and protobuf field decoding from that work under its MIT license.
+[SYSTEM ONE telemetry proof of concept](https://github.com/kyleawayan/djay-pro-bridge/tree/poc/system-one-telemetry) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+S8 input report and control facts were checked against [kontrol-s8-protocol](https://github.com/gusgustavodj/kontrol-s8-protocol) and [kontrol-s8-mixxx-mappings](https://github.com/gusgustavodj/kontrol-s8-mixxx-mappings). The channel VU report layout was verified on the S8. [Encdr S8 LED mapping notes](https://github.com/RufusIbiza/Encdr/blob/v0.9.18/s8_discovery/LED_MAPPING_STATUS.md)
+
+The screen renderer places deck metadata beside artwork and draws separate overview and detailed waveforms with playback and beat-grid overlays. [SYSTEM ONE Inspector](https://github.com/kyleawayan/djay-pro-bridge/blob/poc/system-one-telemetry/Sources/SystemOneInspector/DashboardWindow.swift)
+
+The library view shows the current library, highlighted selection, title, artist, BPM, key, and track counts using djay Pro telemetry. [Traktor Kontrol screen layout reference](https://github.com/ErikMinekus/traktor-kontrol-screens)
