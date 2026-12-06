@@ -2,6 +2,8 @@
 
 Use the Traktor Kontrol S8 with djay Pro on macOS. Mix with the S8’s hardware controls and LED feedback, and see live waveforms, track details, and the djay library on its two built-in screens.
 
+**Kontrol S5 or D2 owner?** Try the experimental [S5 and D2 hardware-test branch](https://github.com/DavidMrLane/s8-djay-bridge/tree/test/kontrol-s5-d2#s5-and-d2-hardware-testers-wanted) and tell us how it works on your setup.
+
 ## Demo
 
 [![Watch the Traktor Kontrol S8 and djay Pro bridge demo on YouTube](https://i.ytimg.com/vi/pS3GRXySgPM/hqdefault.jpg)](https://youtu.be/pS3GRXySgPM)
