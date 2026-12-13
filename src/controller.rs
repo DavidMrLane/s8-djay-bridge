@@ -73,6 +73,7 @@ impl Controller {
             return name;
         }
         match name {
+            "touchstrip" => ["left_touchstrip", "right_touchstrip"][side],
             "browse" => ["browse_encoder_left", "browse_encoder_right"][side],
             "loop_enc" => ["loop_encoder_left", "loop_encoder_right"][side],
             "encoder_loop_press" => ["left_loop_push", "right_loop_push"][side],
@@ -135,41 +136,6 @@ impl Controller {
     }
 }
 
-pub fn s5_navigation_encoder(name: &str) -> Option<(usize, &'static str)> {
-    match name {
-        "left_screen_encoder_2" => Some((0, "browse_encoder_left")),
-        "right_screen_encoder_2" => Some((1, "browse_encoder_right")),
-        "left_screen_encoder_3" => Some((2, "loop_encoder_left")),
-        "right_screen_encoder_3" => Some((3, "loop_encoder_right")),
-        _ => None,
-    }
-}
-
-pub fn coarse_encoder_steps(accumulator: &mut f32, delta: f32) -> Option<i32> {
-    if !delta.is_finite() || delta.abs() > 0.25 {
-        return None;
-    }
-    const STEP: f32 = 0.12;
-    *accumulator += delta;
-    let steps = (*accumulator / STEP).trunc() as i32;
-    *accumulator -= steps as f32 * STEP;
-    (steps != 0).then_some(steps)
-}
-
-pub fn s5_navigation_button(name: &'static str, browsing: [bool; 2]) -> &'static str {
-    match name {
-        "left_screen_left_4" => "left_browse_push",
-        "right_screen_left_4" => "right_browse_push",
-        "left_screen_left_1" if browsing[0] => "left_on_1",
-        "right_screen_left_1" if browsing[1] => "right_on_1",
-        "left_screen_right_4" if browsing[0] => "left_on_4",
-        "right_screen_right_4" if browsing[1] => "right_on_4",
-        "left_screen_right_4" => "left_loop_push",
-        "right_screen_right_4" => "right_loop_push",
-        _ => name,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +164,9 @@ mod tests {
     fn supported_controllers_match_encdr_screen_and_led_layouts() {
         let mut registry = DescriptorRegistry::new();
         registry.load_builtins().unwrap();
+        registry
+            .load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/descriptors"))
+            .unwrap();
         for (controller, product_id) in [
             (Controller::S8, 0x1370),
             (Controller::S5, 0x1420),
@@ -239,26 +208,134 @@ mod tests {
     }
 
     #[test]
-    fn s5_navigation_uses_documented_performance_encoders_and_screen_buttons() {
+    fn d2_strip_follows_physical_side() {
         assert_eq!(
-            s5_navigation_encoder("right_screen_encoder_2"),
-            Some((1, "browse_encoder_right"))
+            Controller::D2.input_name("touchstrip", 0),
+            "left_touchstrip"
         );
         assert_eq!(
-            s5_navigation_encoder("left_screen_encoder_3"),
-            Some((2, "loop_encoder_left"))
+            Controller::D2Pair.input_name("touchstrip", 1),
+            "right_touchstrip"
         );
-        assert_eq!(
-            s5_navigation_button("right_screen_right_4", [false, true]),
-            "right_on_4"
+    }
+
+    #[test]
+    fn s5_reports_decode_physical_controls() {
+        use encdr::{core::event::Event, device::parser::PacketParser};
+        let mut registry = DescriptorRegistry::new();
+        registry.load_builtins().unwrap();
+        registry
+            .load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/descriptors"))
+            .unwrap();
+        let desc = registry.find(0x17cc, 0x1420).unwrap().clone();
+        let names = registry.intern_descriptor_names(&desc);
+        let mut parser = PacketParser::new(DeviceId::default(), &desc, names);
+        let mut events = Vec::new();
+        let mut buttons = [0; 30];
+        buttons[0] = 1;
+        parser.parse_from("control", &buttons, &mut events);
+        events.clear();
+        buttons[9] = 0x10;
+        parser.parse_from("control", &buttons, &mut events);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Button {
+                name: "left_shift",
+                pressed: true,
+                ..
+            }
+        )));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            Event::Button {
+                name: "left_play",
+                ..
+            }
+        )));
+        events.clear();
+        buttons[9] = 4;
+        buttons[12] = 0x20;
+        buttons[1] = 0xf1;
+        buttons[2] = 0x1f;
+        buttons[21] = 2;
+        buttons[27] = 1;
+        parser.parse_from("control", &buttons, &mut events);
+        for expected in ["left_play", "right_play"] {
+            assert!(events.iter().any(
+                |e| matches!(e, Event::Button { name, pressed: true, .. } if *name == expected)
+            ));
+        }
+        for (expected, step) in [
+            ("browse_encoder_left", 1),
+            ("loop_encoder_left", -1),
+            ("browse_encoder_right", -1),
+            ("loop_encoder_right", 1),
+        ] {
+            assert!(events.iter().any(|e| matches!(e, Event::Encoder { name, delta, .. } if *name == expected && *delta == step)), "{expected}");
+        }
+        for (expected, position) in [("left_touchstrip", 0.5), ("right_touchstrip", 0.25)] {
+            assert!(events.iter().any(|e| matches!(e, Event::Slider {name,value,..} if *name == expected && *value == position)), "{expected}");
+        }
+        let mut analog = [0; 79];
+        analog[0] = 2;
+        parser.parse_from("control", &analog, &mut events);
+        events.clear();
+        for byte in [1, 3, 5, 7, 9, 19, 59, 73] {
+            analog[byte..byte + 2].copy_from_slice(&4095u16.to_le_bytes());
+        }
+        parser.parse_from("control", &analog, &mut events);
+        for expected in [
+            "mixer_fader_a",
+            "mixer_fader_b",
+            "mixer_fader_c",
+            "mixer_fader_d",
+            "crossfader",
+            "mixer_gain_a",
+            "left_fx_dial_1",
+            "right_fx_dial_4",
+        ] {
+            assert!(events.iter().any(|e| matches!(e, Event::Slider { name,value,.. } if *name == expected && *value == 1.0)), "{expected}");
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::EncoderFine { .. }))
         );
-        assert_eq!(
-            s5_navigation_button("right_screen_right_4", [false, false]),
-            "right_loop_push"
-        );
-        let mut accumulated = 0.0;
-        assert_eq!(coarse_encoder_steps(&mut accumulated, 0.07), None);
-        assert_eq!(coarse_encoder_steps(&mut accumulated, 0.06), Some(1));
-        assert_eq!(coarse_encoder_steps(&mut accumulated, -0.20), Some(-1));
+    }
+
+    #[test]
+    fn s5_led_reports_keep_meters_separate_from_buttons() {
+        use encdr::{LedValue, device::led_builder::LedBuilder};
+        let mut registry = DescriptorRegistry::new();
+        let desc = registry
+            .load_json(include_str!("../descriptors/ni_kontrol_s5.json"))
+            .unwrap();
+        for (side, layout) in desc.leds[..2].iter().enumerate() {
+            let mut leds = LedBuilder::new(layout, &desc.interfaces[0]);
+            assert!(leds.set("play", LedValue::Bright));
+            assert!(leds.set_strip("touchstrip_blue", &[1; 25]));
+            assert!(leds.set_strip("touchstrip_orange", &[2; 25]));
+            let report = leds.flush().unwrap();
+            assert_eq!(report.len(), 105);
+            assert_eq!(report[0], 0x80 + side as u8);
+            assert_ne!(report[54], 0);
+            assert_eq!(&report[55..80], &[1; 25]);
+            assert_eq!(&report[80..], &[2; 25]);
+        }
+        let mut mixer = LedBuilder::new(&desc.leds[2], &desc.interfaces[0]);
+        assert!(mixer.set("mixer_cue_d", LedValue::Bright));
+        assert!(mixer.set("mixer_filter_on_a", LedValue::Bright));
+        for (deck, offset) in [(0, 30), (1, 41), (2, 19), (3, 52)] {
+            let mut payload = [0; 73];
+            crate::update_mixer_vu_payload(&mut payload, deck, 127);
+            assert!(mixer.set_strip("channel_meters", &payload[..44]));
+            let report = mixer.flush().unwrap();
+            assert_eq!(report.len(), 74);
+            assert_eq!(report[0], 0x82);
+            assert_ne!(report[1 + 18], 0);
+            assert_ne!(report[1 + 11], 0);
+            assert_eq!(&report[1 + offset..1 + offset + 11], &[127; 11]);
+            assert_eq!(report[20..].iter().filter(|&&v| v != 0).count(), 11);
+        }
     }
 }

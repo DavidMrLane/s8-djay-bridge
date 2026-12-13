@@ -14,9 +14,9 @@ Have a **Traktor Kontrol S5** or **one or two Kontrol D2s** and run djay Pro on 
 
 Check out `test/kontrol-s5-d2`, then follow the MIDI mapping and build instructions below. If you have two D2s, plug both in before starting the bridge.
 
-- **S5** — Check that both screens update. Try the Browse and Loop controls listed below, the transport and pads, and the mixer controls and button LEDs. Check that Remix opens the sampler and Shift + Remix opens Stems. Verify the mute and solo pads on each deck layer. S5 channel VU LEDs are outside the scope of this test.
-- **One D2** — Check that the screen, controls, and pad LEDs follow the selected deck as you cycle through A–D.
-- **Two D2s** — Check that the left unit controls A/C and the right unit controls B/D. Try switching decks, browsing, and loading on each side. If the units come up swapped, try `S8_SWAP_D2_SIDES=1` and let us know.
+- **S5** — Check that both screens update. Try the Browse and Loop controls listed below, the transport and pads, and the mixer controls and button LEDs. Check that Remix opens the sampler and Shift + Remix opens Stems. Verify the mute and solo pads on each deck layer. Check that each channel meter follows its own deck while Cue and Filter LEDs stay in sync.
+- **One D2** — Check that the screen, controls, and pad LEDs follow the selected deck as you cycle through A–D. Try scrubbing with the touchstrip on each deck.
+- **Two D2s** — Check that the left unit controls A/C and the right unit controls B/D. Try switching decks, browsing, and loading on each side. Check that each touchstrip controls only its own deck. If the units come up swapped, try `S8_SWAP_D2_SIDES=1` and let us know.
 
 Please report what works and what doesn’t. Include your controller setup, macOS and djay Pro versions, and the steps to reproduce any issues. Startup logs are helpful if a controller or screen doesn’t connect. [Report hardware test results](https://github.com/DavidMrLane/s8-djay-bridge/issues/new)
 
@@ -57,20 +57,18 @@ If GPU initialization fails, the bridge falls back to CPU rendering.
 
 The bridge supports one Kontrol S8, one S5, or up to two D2s. Run it the same
 way for all three and select the **Kontrol S8 Bridge** MIDI mapping in djay.
-S5 and D2 support uses Encdr's bundled hardware descriptors and has yet to be
-verified on physical units.
+The S5 uses the project’s `descriptors/ni_kontrol_s5.json` override. The D2
+uses Encdr’s built-in descriptor. Both still need physical testing with this bridge.
 
-- **S5** uses both screens and the usual A/C and B/D deck layers. Turn the
-  second knob under either screen to browse and press the bottom-left screen
-  button to select. The third knob adjusts loop length. The bottom-right
-  screen button toggles loops in deck view and starts preview in Browse.
-  Turn the first knob in a track list to sort and use the top-left screen
-  button to change the direction. **Shift + Remix** opens Stems mode.
-  Pads 1–4 toggle Vocal, Harmonic, Bass, and Drums, and pads 5–8 solo those
-  same stems. **Remix** opens the sampler. Reimport the MIDI mapping from this
-  branch to enable the solo pads. These assignments use the controls
-  available in Encdr's S5 descriptor. Channel VU writes use an S8-specific
-  report, so the bridge does not drive S5 mixer meters.
+- **S5** uses both screens and the usual A/C and B/D deck layers. Turn Browse
+  to navigate and press it to select. View toggles the browser. Turn Loop
+  to change loop length in deck view and press it to toggle looping.
+  In a track list, turn Loop to sort, press Settings while the sort menu
+  is visible to reverse the order, or press the right performance mode
+  button to preview. The left performance mode button selects Auto Loop pads.
+  **Shift + Remix** opens Stems mode. Pads 1–4 toggle Vocal, Harmonic, Bass
+  and Drums, and pads 5–8 solo those stems. **Remix** opens the sampler.
+  Channel meters use djay’s VU feedback alongside the Cue and Filter LEDs.
 - **D2** follows the selected djay deck on its own screen. With two D2s
   connected at startup, the left unit controls A/C and the right unit B/D.
   The Deck button toggles between the two decks on that unit. With one D2 it
@@ -168,6 +166,8 @@ and protobuf field decoding from that work under its MIT license.
 [SYSTEM ONE telemetry proof of concept](https://github.com/kyleawayan/djay-pro-bridge/tree/poc/system-one-telemetry) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 S8 input report and control facts were checked against [kontrol-s8-protocol](https://github.com/gusgustavodj/kontrol-s8-protocol) and [kontrol-s8-mixxx-mappings](https://github.com/gusgustavodj/kontrol-s8-mixxx-mappings). The channel VU report layout was verified on the S8. [Encdr S8 LED mapping notes](https://github.com/RufusIbiza/Encdr/blob/v0.9.18/s8_discovery/LED_MAPPING_STATUS.md)
+
+Thanks to [varyform](https://github.com/varyform) for documenting and testing the S5 hardware layout in [kontrol-s5](https://github.com/varyform/kontrol-s5). We used that work to correct the bridge’s S5 control mappings and LED reports and to add channel VU meters.
 
 The screen renderer places deck metadata beside artwork and draws separate overview and detailed waveforms with playback and beat-grid overlays. [SYSTEM ONE Inspector](https://github.com/kyleawayan/djay-pro-bridge/blob/poc/system-one-telemetry/Sources/SystemOneInspector/DashboardWindow.swift)
 

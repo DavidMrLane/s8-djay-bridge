@@ -139,7 +139,6 @@ fn main() -> Result<()> {
     let mut sort_knob_touched = [false; 2];
     let mut sort_menu_until = [None; 2];
     let mut sort_knob_delta = [0.0_f32; 2];
-    let mut s5_encoder_delta = [0.0_f32; 4];
     let mut sort_leds = [None; 2];
     let mut sort_refresh = false;
     let mut pending_folder_entry: Option<(usize, u32, std::time::Instant)> = None;
@@ -246,14 +245,6 @@ fn main() -> Result<()> {
                     let name = if side == 0 { "left_shift" } else { "right_shift" };
                     Event::Button { device, name, pressed }
                 }
-                Event::EncoderFine { device, name, delta } if controller == Controller::S5
-                    && let Some((index, name)) = controller::s5_navigation_encoder(name) =>
-                {
-                    let Some(delta) = controller::coarse_encoder_steps(&mut s5_encoder_delta[index], delta) else {
-                        continue;
-                    };
-                    Event::Encoder { device, name, delta }
-                }
                 event => event,
             };
             match event {
@@ -354,17 +345,12 @@ fn main() -> Result<()> {
                 },
                 Event::Button { name, pressed, .. } => {
                     let name = controller.input_name(name, side);
-                    let name = if controller == Controller::S5 {
-                        // Release a held loop button on its original action,
-                        // even if the screen switched to Browse in between.
-                        let deck_view_button = controller::s5_navigation_button(name, [false; 2]);
-                        if !pressed && held_deck_buttons.contains_key(deck_view_button) {
-                            deck_view_button
-                        } else {
-                            controller::s5_navigation_button(name, ui.browser_screens)
-                        }
-                    } else {
-                        name
+                    let name = match name {
+                        "left_screen_left_1" if controller == Controller::S5 && ui.browser_screens[0] => "left_on_1",
+                        "right_screen_left_1" if controller == Controller::S5 && ui.browser_screens[1] => "right_on_1",
+                        "left_screen_right_4" if controller == Controller::S5 && ui.browser_screens[0] => "left_on_4",
+                        "right_screen_right_4" if controller == Controller::S5 && ui.browser_screens[1] => "right_on_4",
+                        _ => name,
                     };
                     if let Some((side, selected)) = controller.deck_selection(name, ui.active_decks, side) {
                         if pressed && ui.active_decks[side] != selected {
@@ -789,6 +775,15 @@ fn main() -> Result<()> {
                         _ => None,
                     };
                     if let Some(channel) = loop_deck {
+                        let index = channel as usize;
+                        if controller == Controller::S5 && ui.browser_screens[index] && ui.has_track_list() && delta != 0 {
+                            sort_menu_until[index] = Some(std::time::Instant::now() + Duration::from_secs(1));
+                            ui.browser_sort_menu[index] = true;
+                            ui.browser_sort.step(delta as i8);
+                            let _ = tx.send(telemetry::library_sort(ui.browser_sort));
+                            sort_refresh = true;
+                            continue;
+                        }
                         if delta != 0 {
                             if !shift[channel as usize] {
                                 loop_adjusted_at[channel as usize] =
@@ -1353,9 +1348,8 @@ fn main() -> Result<()> {
                         encdr.set_led_in_group(device, group, name, value);
                     }
                     if controller == Controller::S5 {
-                        for name in ["screen_left_4", "screen_right_4"] {
-                            encdr.set_led_in_group(device, group, name, LedValue::Bright);
-                        }
+                        encdr.set_led_in_group(device, group, "screen_right_4", browse_toggle);
+                        encdr.set_led_in_group(device, group, "screen_left_1", LedValue::Dim);
                     }
                     sort_leds[index] = None;
                 }
@@ -1434,6 +1428,11 @@ fn main() -> Result<()> {
                     continue;
                 }
                 loop_led_steps[index] = Some(step);
+                if controller == Controller::S5 {
+                    let value = if step.is_some() { LedValue::Bright } else { LedValue::Dim };
+                    encdr.set_led_in_group(device, group, "loop_white", value);
+                    continue;
+                }
                 for segment in 0..4 {
                     let white = if step.is_none() {
                         LedValue::Dim
@@ -1461,6 +1460,12 @@ fn main() -> Result<()> {
             }
         }
 
+        // Both mixers use C/A/B/D order. Only send the 44 meter bytes to
+        // the S5, preserving its cue and filter LEDs in the same report.
+        if controller == Controller::S5 && has_control && mixer_dirty {
+            encdr.set_led_strip_in_group(device, "mixer", "channel_meters", &mixer_vu_payload[..44]);
+            mixer_dirty = false;
+        }
         // The hardware-confirmed replay waits after enabling mixer mode.
         if controller == Controller::S8 && has_control && mixer_dirty && std::time::Instant::now() >= mixer_ready_at {
             let mut payload = mixer_vu_payload;
