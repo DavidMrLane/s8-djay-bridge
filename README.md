@@ -33,7 +33,7 @@ repeated across decks.
 
 ## Build and run
 
-Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and Encdr Skia 0.9.18 from crates.io. Skia draws both 480×272 displays on one canvas.
+Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and Encdr Skia 0.9.19 from crates.io. Skia draws both 480×272 displays on one canvas.
 
 ```sh
 cargo run --release --bin s8-djay-bridge
