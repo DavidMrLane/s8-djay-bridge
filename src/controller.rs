@@ -8,7 +8,28 @@ pub enum Controller {
     D2Pair,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadMode {
+    #[default]
+    HotCue,
+    Loop,
+    Freeze,
+    Remix,
+    Stems,
+}
+
 impl Controller {
+    pub fn pad_mode(self, button: u8, shift: bool) -> Option<PadMode> {
+        Some(match button {
+            78 => PadMode::HotCue,
+            79 => PadMode::Loop,
+            80 => PadMode::Freeze,
+            81 if self == Self::S5 && shift => PadMode::Stems,
+            81 => PadMode::Remix,
+            _ => return None,
+        })
+    }
+
     pub fn filter() -> ControllerFilter {
         ControllerFilter::Ids(vec![(0x17cc, 0x1370), (0x17cc, 0x1420), (0x17cc, 0x1400)])
     }
@@ -327,7 +348,7 @@ mod tests {
         assert!(mixer.set("mixer_filter_on_a", LedValue::Bright));
         for (deck, offset) in [(0, 30), (1, 41), (2, 19), (3, 52)] {
             let mut payload = [0; 73];
-            crate::update_mixer_vu_payload(&mut payload, deck, 127);
+            crate::bridge::mixer::update_mixer_vu_payload(&mut payload, deck, 127);
             assert!(mixer.set_strip("channel_meters", &payload[..44]));
             let report = mixer.flush().unwrap();
             assert_eq!(report.len(), 74);
