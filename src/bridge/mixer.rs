@@ -128,11 +128,7 @@ impl Bridge {
             if self.controller != Controller::S8 {
                 return true;
             }
-            let was_pressed = self.channels[channel].mode_pressed;
-            self.channels[channel].mode_pressed = pressed && has_control;
-            if was_pressed && !pressed && has_control {
-                let software = !self.channels[channel].software;
-                self.channels[channel].software = software;
+            if let Some(software) = self.channels[channel].mode_button(pressed, has_control) {
                 tracing::debug!(target: "s8_mixer", name, software, "S8 channel mode");
                 let level = if software {
                     self.channels[channel].software_fader_levels

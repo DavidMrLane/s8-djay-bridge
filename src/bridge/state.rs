@@ -44,3 +44,60 @@ pub(super) struct MixerChannelState {
     pub(super) software_fader_levels: Option<f32>,
     pub(super) meter_seen: bool,
 }
+
+/// Releases must target the deck and CC that received the press, even if
+/// the physical side has since switched layers or pad modes.
+#[derive(Default)]
+pub(super) struct HeldButtons(HashMap<&'static str, [u8; 3]>);
+
+impl HeldButtons {
+    pub(super) fn press(&mut self, name: &'static str, message: &[u8]) {
+        self.0.insert(name, [message[0], message[1], 0]);
+    }
+    pub(super) fn release(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.0.remove(name).map(Vec::from)
+    }
+}
+
+impl MixerChannelState {
+    /// Only a complete press and release while we own the controller toggles the channel.
+    pub(super) fn mode_button(&mut self, pressed: bool, has_control: bool) -> Option<bool> {
+        let was_pressed = self.mode_pressed;
+        self.mode_pressed = pressed && has_control;
+        if was_pressed && !pressed && has_control {
+            self.software = !self.software;
+            Some(self.software)
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn release_targets_original_layer_once() {
+    let mut held = HeldButtons::default();
+    let mut active = 2;
+    held.press("left_play", &[0xb0 | active, 0, 127]);
+    active = 0;
+    held.press("left_cue", &[0xb0 | active, 1, 127]);
+    assert_eq!(held.release("left_play"), Some(vec![0xb2, 0, 0]));
+    assert_eq!(held.release("left_play"), None);
+    assert_eq!(held.release("left_cue"), Some(vec![0xb0, 1, 0]));
+}
+
+#[test]
+fn mixer_mode_requires_an_uninterrupted_press_and_release() {
+    let mut channel = MixerChannelState {
+        software: true,
+        ..Default::default()
+    };
+    assert_eq!(channel.mode_button(true, true), None);
+    assert_eq!(channel.mode_button(false, false), None);
+    assert_eq!(channel.mode_button(false, true), None);
+    assert!(channel.software);
+    for expected in [false, true] {
+        assert_eq!(channel.mode_button(true, true), None);
+        assert_eq!(channel.mode_button(false, true), Some(expected));
+        assert_eq!(channel.mode_button(false, true), None);
+    }
+}

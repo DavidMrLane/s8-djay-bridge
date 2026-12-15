@@ -245,11 +245,10 @@ impl Bridge {
             }
             return;
         }
-        if !pressed && let Some(mut message) = self.held_deck_buttons.remove(name) {
+        if !pressed && let Some(message) = self.held_deck_buttons.release(name) {
             if message[1] == 122 {
                 self.sides[usize::from(name.starts_with("right_"))].browse_press_cc = None;
             }
-            message[2] = 0;
             let _ = self.tx.send(message);
             return;
         }
@@ -354,7 +353,7 @@ impl Bridge {
             if message[1] == 0 && pressed && self.sides[deck].shift {
                 let active = self.ui.active_decks[deck] as u8;
                 let scheduled_play = vec![0xbf, 40 + active, 127];
-                self.held_deck_buttons.insert(name, scheduled_play.clone());
+                self.held_deck_buttons.press(name, &scheduled_play);
                 let _ = self.tx.send(scheduled_play);
                 return;
             }
@@ -423,7 +422,7 @@ impl Bridge {
                         self.sides[deck].browse_press_cc = None;
                         let active = self.ui.active_decks[deck] as u8;
                         let reset = vec![0xbf, 44 + active, 127];
-                        self.held_deck_buttons.insert(name, reset.clone());
+                        self.held_deck_buttons.press(name, &reset);
                         let _ = self.tx.send(reset);
                         return;
                     }
@@ -544,7 +543,7 @@ impl Bridge {
                         }
                         PadAction::Control(control) => message[1] = control,
                         PadAction::Solo(solo) => {
-                            self.held_deck_buttons.insert(name, solo.clone());
+                            self.held_deck_buttons.press(name, &solo);
                             let _ = self.tx.send(solo);
                             return;
                         }
@@ -557,7 +556,7 @@ impl Bridge {
             {
                 message[0] = 0xb0 | self.ui.active_decks[deck] as u8;
                 if pressed {
-                    self.held_deck_buttons.insert(name, message.clone());
+                    self.held_deck_buttons.press(name, &message);
                 }
             }
             let _ = self.tx.send(message);

@@ -44,7 +44,7 @@ struct Bridge {
     decks: [DeckState; 4],
     channels: [MixerChannelState; 4],
     trace_needle_drop: bool,
-    held_deck_buttons: HashMap<&'static str, Vec<u8>>,
+    held_deck_buttons: HeldButtons,
     shifted_hot_cues: HashMap<&'static str, (u8, usize, Option<Instant>)>,
     deck_leds: [HashMap<&'static str, LedValue>; 4],
     pending_track_load: [Option<(telemetry::LibraryRow, Option<encdr_skia::Image>)>; 4],
@@ -144,7 +144,7 @@ pub(crate) fn run() -> Result<()> {
         ..Default::default()
     });
     let trace_needle_drop = std::env::var_os("S8_TRACE_NEEDLE_DROP").is_some();
-    let held_deck_buttons = std::collections::HashMap::<&str, Vec<u8>>::new();
+    let held_deck_buttons = HeldButtons::default();
     let shifted_hot_cues =
         std::collections::HashMap::<&str, (u8, usize, Option<std::time::Instant>)>::new();
     let deck_leds = std::array::from_fn::<_, 4, _>(|_| std::collections::HashMap::new());
