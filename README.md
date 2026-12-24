@@ -103,22 +103,23 @@ remain blank until you play or seek through them.
 
 The app initializes its MIDI ports before waiting for a connected controller. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
 
-### Playlist browsing
+### Library browsing
 
-For fully cached lists of 12–128 playlists without a folder header, the bridge
-sends the destination row directly to djay when you stop turning Browse.
-The S8 keeps that selection even if djay sends no confirmation. Other folder
-lists use relative moves. An expanded folder can open as you scroll onto it.
-Press Back to collapse it.
+The S8 shows library information from djay Pro over the SYSTEM ONE protocol.
+The highlight moves immediately as you turn the Browse knob.
 
-### Browser limitations
+- Once the bridge has received every row in a list containing only playlists,
+  it can tell djay to jump straight to the highlighted playlist, skipping the
+  playlists in between.
+- Other lists use relative scrolling, so the desktop selection may take a
+  moment to catch up.
+- An expanded folder can open automatically when you reach it. Press Back
+  to collapse it.
 
-The S8 browser mirrors the library data djay sends over SYSTEM ONE MIDI SysEx.
-djay sends the row count, selection, and row contents in separate updates. The
-bridge requests more rows as you scroll, so large folders and playlists can show
-blank rows while those requests are being answered. Selection and folder changes
-can also appear on the desktop before the S8 gets the updates it needs to show
-the new list. The S8 browser's responsiveness depends on that feed.
+**Known limitations**
+
+In large folders and playlists, some rows may briefly appear blank while
+the S8 waits for djay to send their contents.
 
 ## Features
 

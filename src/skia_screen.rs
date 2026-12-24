@@ -465,11 +465,15 @@ impl ScreenState {
         // Native row indexes can address edges and single steps exactly.
         if self.system_one_browse
             && self.browsing_playlists()
-            && (12..=128).contains(&count)
             && self.library.rows.len() as u64 == count
             && first == 0
             && u64::from(last) + 1 == count
-            && self.library.rows.iter().all(|row| row.kind == "Playlist")
+            && self
+                .library
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(index, row)| row.id as usize == index && row.kind == "Playlist")
         {
             self.folder_step_in_flight = Some(FolderStep {
                 edge_step: false,
@@ -477,7 +481,7 @@ impl ScreenState {
                 sent_at: now,
                 expected: target,
             });
-            return Some(target as i32 - current as i32);
+            return Some(direction * i32::try_from(target.abs_diff(current)).unwrap_or(i32::MAX));
         }
 
         // Stop a batch before the edge zone, then confirm each remaining
@@ -995,6 +999,37 @@ mod browser_tests {
     }
 
     #[test]
+    fn native_selection_handles_small_and_large_playlist_lists() {
+        for count in [2u32, 8, 11, 129, 300] {
+            let mut screen = ScreenState::default();
+            screen.update_library(LibraryUpdate {
+                row_count: Some(count.into()),
+                selected: Some(0),
+                rows: (0..count)
+                    .map(|id| crate::telemetry::LibraryRow {
+                        id,
+                        kind: "Playlist".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let last = count - 1;
+            for (steps, target) in [(last as i32, last), (-(last as i32), 0)] {
+                screen.advance_playlist_highlight(steps);
+                screen.flush_playlist_scroll();
+                assert_eq!(screen.next_folder_scroll(), Some(steps));
+                assert_eq!(screen.pending_native_row(), Some(target));
+                screen.update_library(LibraryUpdate {
+                    selected: Some(target),
+                    ..Default::default()
+                });
+                assert!(screen.folder_confirmed(target));
+            }
+        }
+    }
+
+    #[test]
     fn default_uses_relative_steps_for_incomplete_playlist_cache() {
         let mut screen = ScreenState::default();
         screen.library = rotary_list().library;
@@ -1328,8 +1363,11 @@ mod browser_tests {
     }
 
     #[test]
-    fn folder_scroll_waits_for_confirmation_and_discards_unexpected_moves() {
-        let mut screen = ScreenState::default();
+    fn relative_folder_scroll_waits_for_confirmation_and_discards_unexpected_moves() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            ..Default::default()
+        };
         screen.update_library(LibraryUpdate {
             row_count: Some(6),
             selected: Some(1),
