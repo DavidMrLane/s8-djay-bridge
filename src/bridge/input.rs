@@ -393,10 +393,9 @@ impl Bridge {
                 cc @ 64..=67 if self.ui.browser_screens[deck] => {
                     if pressed && cc == 64 && self.ui.browser_sort_menu[deck] {
                         self.ui.browser_sort.ascending = !self.ui.browser_sort.ascending;
-                        let _ = self.tx.send(telemetry::library_sort(self.ui.browser_sort));
                         self.sides[deck].sort_menu_until =
                             Some(std::time::Instant::now() + Duration::from_secs(1));
-                        self.sort_refresh = true;
+                        self.apply_browser_sort();
                     } else if pressed && cc == 67 {
                         let _ = self.tx.send(vec![message[0], 69, 127]);
                         let _ = self.tx.send(vec![message[0], 69, 0]);
@@ -436,22 +435,14 @@ impl Bridge {
                         return;
                     }
                     if pressed {
-                        if self
-                            .ui
-                            .library
-                            .selected
-                            .is_some_and(|row| self.ui.library.is_current_folder_header(row))
-                        {
+                        self.ui.flush_playlist_scroll();
+                        if !self.ui.has_track_list() && self.ui.browser_highlight().is_none() {
                             self.sides[deck].browse_press_cc = None;
                             return;
                         }
                         if let Some(row) = self.ui.browser_highlight()
                             && self.ui.library.selected != Some(row)
-                            && self
-                                .ui
-                                .library
-                                .row(row)
-                                .is_some_and(|item| item.kind != "Track")
+                            && !self.ui.has_track_list()
                         {
                             self.sides[deck].browse_press_cc = None;
                             self.pending_folder_entry =
@@ -580,8 +571,7 @@ impl Bridge {
                     Some(std::time::Instant::now() + Duration::from_secs(1));
                 self.ui.browser_sort_menu[index] = true;
                 self.ui.browser_sort.step(delta as i8);
-                let _ = self.tx.send(telemetry::library_sort(self.ui.browser_sort));
-                self.sort_refresh = true;
+                self.apply_browser_sort();
                 return;
             }
             if delta != 0 {
@@ -677,8 +667,7 @@ impl Bridge {
                         if steps != 0 {
                             self.sides[deck].sort_knob_delta %= SORT_STEP;
                             self.ui.browser_sort.step(steps);
-                            let _ = self.tx.send(telemetry::library_sort(self.ui.browser_sort));
-                            self.sort_refresh = true;
+                            self.apply_browser_sort();
                         }
                     }
                     return;

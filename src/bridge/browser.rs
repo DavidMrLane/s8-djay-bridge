@@ -1,5 +1,11 @@
 use super::*;
 impl Bridge {
+    pub(super) fn apply_browser_sort(&mut self) {
+        // SYSTEM ONE sets both the field and direction in a single command.
+        let _ = self.tx.send(telemetry::library_sort(self.ui.browser_sort));
+        self.sort_refresh = true;
+    }
+
     pub(super) fn tick_browser(&mut self) {
         for side in 0..2 {
             self.ui.browser_sort_menu[side] = self.ui.browser_screens[side]
@@ -24,27 +30,58 @@ impl Bridge {
             }
         }
 
+        if let Some(side) = self.ui.take_folder_focus() {
+            let status = 0xb0 | side as u8;
+            let _ = self.tx.send(vec![status, 76, 127]);
+            let _ = self.tx.send(vec![status, 76, 0]);
+            tracing::debug!(target:"s8_browse",side,"Focusing first playlist after folder entry");
+            return;
+        }
+
         if self.ui.browser_screens.contains(&true)
             && !self.ui.has_track_list()
             && let Some(steps) = self.ui.next_folder_scroll()
         {
+            let absolute = self.ui.pending_native_row();
+            let mode = if absolute.is_some() {
+                "system-one"
+            } else if self.ui.direct_browse {
+                "direct"
+            } else if self.ui.use_rotary_for_pending_step() {
+                "rotary"
+            } else {
+                "buttons"
+            };
+            tracing::debug!(target:"s8_browse", mode, steps, confirmed=?self.ui.library.selected, target_row=?self.ui.browser_highlight(), "Sending folder scroll");
             let status = 0xb0 | self.folder_scroll_side;
-            let cc = if steps > 0 { 76 } else { 120 };
-            for _ in 0..steps.unsigned_abs() {
-                let _ = self.tx.send(vec![status, cc, 127]);
-                let _ = self.tx.send(vec![status, cc, 0]);
+            // Use explicit Up/Down buttons near an edge to avoid rotary acceleration.
+            if let Some(row) = absolute {
+                tracing::debug!(target:"s8_browse", row, "Sending SYSTEM ONE SetLibraryCurrentRow");
+                let _ = self.tx.send(telemetry::library_current_row(row));
+            } else if self.ui.use_rotary_for_pending_step() {
+                let _ = self.tx.send(rotary_message(self.folder_scroll_side, steps));
+            } else {
+                let cc = if steps > 0 { 76 } else { 120 };
+                for _ in 0..steps.unsigned_abs() {
+                    let _ = self.tx.send(vec![status, cc, 127]);
+                    let _ = self.tx.send(vec![status, cc, 0]);
+                }
             }
         }
 
         if let Some((side, row, started)) = self.pending_folder_entry {
-            if !self.ui.browser_screens[side] || started.elapsed() >= Duration::from_secs(5) {
+            if !self.ui.browser_screens[side]
+                || self.ui.browser_highlight() != Some(row)
+                || started.elapsed() >= Duration::from_secs(5)
+            {
                 self.pending_folder_entry = None;
-            } else if self.ui.library.selected == Some(row)
+            } else if self.ui.folder_confirmed(row)
                 && let Some(item) = self.ui.library.row(row).filter(|item| item.kind != "Track")
             {
-                let opening_playlist = item.kind == "Playlist";
+                let kind = item.kind.clone();
+                tracing::debug!(target:"s8_browse",side,kind,"Entering library item");
                 self.pending_folder_entry = None;
-                self.ui.await_library_navigation(opening_playlist);
+                self.ui.enter_library_item(side, &kind);
                 self.last_library_viewport = None;
                 // djay's Library Select opens playlist contents as well as folders.
                 let status = 0xb0 | side as u8;
@@ -75,4 +112,14 @@ impl Bridge {
             tracing::debug!(target: "s8_browse", row, missing, "Requested library viewport");
         }
     }
+}
+
+fn rotary_message(side: u8, steps: i32) -> Vec<u8> {
+    vec![0xb0 | side, 71, (64 + steps.clamp(-63, 63)) as u8]
+}
+
+#[test]
+fn relative_rotary_encodes_both_sides() {
+    assert_eq!(rotary_message(0, 13), [0xb0, 71, 77]);
+    assert_eq!(rotary_message(1, -5), [0xb1, 71, 59]);
 }

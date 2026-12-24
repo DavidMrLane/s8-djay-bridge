@@ -133,14 +133,22 @@ pub fn needle_drop(deck: u8, position: f64) -> Vec<u8> {
 
 pub fn library_viewport(first_row: u32) -> Vec<u8> {
     // Envelope field 81 is SetLibraryViewportPosition. Its body holds the row index.
-    let mut row = first_row;
+    library_row_message(0x8a, first_row)
+}
+
+// Field 82 sets the current library row in either direction.
+pub fn library_current_row(row: u32) -> Vec<u8> {
+    library_row_message(0x92, row)
+}
+
+fn library_row_message(tag: u8, mut row: u32) -> Vec<u8> {
     let mut body = vec![0x08];
     while row >= 128 {
         body.push((row as u8 & 0x7f) | 0x80);
         row >>= 7;
     }
     body.push(row as u8);
-    let mut payload = vec![0x8a, 0x05, body.len() as u8];
+    let mut payload = vec![tag, 0x05, body.len() as u8];
     payload.extend(body);
     let mut frame = PREFIX.to_vec();
     frame.extend(pack_7bit(&payload));
@@ -706,14 +714,17 @@ mod library_tests {
     #[test]
     fn track_sort_round_trips_both_directions() {
         let mut sort = LibrarySort::default();
-        sort.step(1);
-        assert_eq!(sort.label(), "Title");
         for ascending in [true, false] {
             sort.ascending = ascending;
-            let Some(Decoded::Library(update)) = decode(&library_sort(sort)) else {
-                panic!("expected track sort mode");
-            };
-            assert_eq!(update.sort, Some(sort));
+            for label in LibrarySort::OPTIONS {
+                sort.step(1);
+                assert_eq!(sort.label(), label);
+                assert_eq!(sort.ascending, ascending);
+                let Some(Decoded::Library(update)) = decode(&library_sort(sort)) else {
+                    panic!("expected track sort mode");
+                };
+                assert_eq!(update.sort, Some(sort));
+            }
         }
     }
 
@@ -734,6 +745,16 @@ mod library_tests {
             ..LibraryRow::default()
         }));
         assert_eq!(library.missing_browser_row(91), None);
+    }
+
+    #[test]
+    fn current_row_round_trips_through_system_one() {
+        for row in [0, 1, 22, 127, 128, u32::MAX] {
+            let Some(Decoded::Library(update)) = decode(&library_current_row(row)) else {
+                panic!("invalid current row frame");
+            };
+            assert_eq!(update.selected, Some(row));
+        }
     }
 
     #[test]

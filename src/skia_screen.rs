@@ -36,6 +36,17 @@ pub enum DeckAdjustment {
     Key,
 }
 
+// A CC71 request for 22 rows produced only four selection updates in djay.
+// Never wait for a larger move than the controller feed has confirmed.
+const ROTARY_BATCH: u32 = 4;
+
+struct FolderStep {
+    edge_step: bool,
+    native: bool,
+    sent_at: Instant,
+    expected: u32,
+}
+
 pub struct ScreenState {
     pub browser_screens: [bool; 2],
     pub browser_sort_menu: [bool; 2],
@@ -54,10 +65,15 @@ pub struct ScreenState {
     browser_artwork: HashMap<u32, Image>,
     row_covers: HashMap<u32, Image>,
     playlist_highlight: Option<u32>,
-    folder_step_in_flight: Option<u32>,
+    playlist_send_after: Option<Instant>,
+    pub rotary_browse: bool,
+    pub direct_browse: bool,
+    pub system_one_browse: bool,
+    folder_step_in_flight: Option<FolderStep>,
     leaving_library_count: Option<Option<u64>>,
     library_count_before_title: bool,
     opening_playlist: bool,
+    entered_folder_side: Option<usize>,
     library_settle_until: Option<Instant>,
     pub track_comments: TrackComments,
 }
@@ -88,10 +104,15 @@ impl Default for ScreenState {
             browser_artwork: HashMap::new(),
             row_covers: HashMap::new(),
             playlist_highlight: None,
+            playlist_send_after: None,
+            rotary_browse: false,
+            direct_browse: false,
+            system_one_browse: true,
             folder_step_in_flight: None,
             leaving_library_count: None,
             library_count_before_title: false,
             opening_playlist: false,
+            entered_folder_side: None,
             library_settle_until: None,
             track_comments: TrackComments::default(),
         }
@@ -222,14 +243,17 @@ impl ScreenState {
             self.folder_step_in_flight = None;
             self.playlist_highlight = None;
         } else if let Some(row) = update.selected
-            && let Some(expected) = self.folder_step_in_flight
+            && let Some(FolderStep {
+                expected, sent_at, ..
+            }) = self.folder_step_in_flight
         {
             let between = self.library.selected.is_some_and(|previous| {
                 (previous.min(expected)..=previous.max(expected)).contains(&row)
             });
             if row == expected {
+                tracing::debug!(target:"s8_browse", row, elapsed_ms=sent_at.elapsed().as_millis(), "Folder move confirmed");
                 self.folder_step_in_flight = None;
-            } else if !between {
+            } else if !between || self.pending_native_row().is_some() {
                 self.folder_step_in_flight = None;
                 self.playlist_highlight = None;
             }
@@ -244,7 +268,41 @@ impl ScreenState {
         self.library.apply(update);
     }
 
+    pub fn enter_library_item(&mut self, side: usize, kind: &str) {
+        self.await_library_navigation(kind == "Playlist");
+        // djay also labels playlist containers as Playlist. Decide whether
+        // to focus the first child only after the new list has arrived.
+        self.entered_folder_side = Some(side);
+    }
+
+    // djay can advertise the first child as row zero while its desktop
+    // selection is still on the parent. Moving focus onto that child does
+    // not change the reported index, so never wait for row one here.
+    pub fn take_folder_focus(&mut self) -> Option<usize> {
+        let side = self.entered_folder_side?;
+        if !self.browser_screens[side] {
+            self.entered_folder_side = None;
+            return None;
+        }
+        if self.library_navigation_pending() {
+            return None;
+        }
+        let count = self.library.row_count?;
+        if count == 0 || self.library.selected.is_some_and(|id| id != 0) || self.has_track_list() {
+            self.entered_folder_side = None;
+            return None;
+        }
+        let selected = self.library.selected?;
+        let first = self.library.row(selected)?;
+        let needs_focus =
+            first.kind == "Playlist" && !self.library.is_current_folder_header(selected);
+        self.entered_folder_side = None;
+        needs_focus.then_some(side)
+    }
+
     pub fn await_library_navigation(&mut self, opening_playlist: bool) {
+        self.entered_folder_side = None;
+        self.playlist_send_after = None;
         self.browser_sort_menu = [false; 2];
         self.playlist_highlight = None;
         self.folder_step_in_flight = None;
@@ -258,6 +316,14 @@ impl ScreenState {
         self.library.selected = None;
         self.library.rows.clear();
         self.row_covers.clear();
+    }
+
+    fn browsing_playlists(&self) -> bool {
+        !self.has_track_list() && self.library.rows.iter().any(|row| row.kind == "Playlist")
+    }
+
+    pub fn flush_playlist_scroll(&mut self) {
+        self.playlist_send_after = None;
     }
 
     pub fn advance_playlist_highlight(&mut self, steps: i32) -> u32 {
@@ -294,20 +360,91 @@ impl ScreenState {
         if (steps > 0 && next <= selected) || (steps < 0 && next >= selected) || steps == 0 {
             return 0;
         }
+        // Let rapid turns and reversals settle locally before moving djay.
+        if !self.direct_browse && (self.browsing_playlists() || self.rotary_browse) {
+            let now = Instant::now();
+            // Combine a continuous gesture into one relative move. Browse
+            // presses flush the delay immediately.
+            let delay_ms = if self.rotary_browse || self.system_one_browse {
+                65
+            } else {
+                85
+            };
+            self.playlist_send_after = Some(now + Duration::from_millis(delay_ms));
+        }
         self.playlist_highlight = Some(next);
         selected.abs_diff(next)
     }
 
     pub fn browser_highlight(&self) -> Option<u32> {
-        self.playlist_highlight
-            .or(self.library.selected)
-            .filter(|&row| !self.library.is_current_folder_header(row))
+        let visible = self.playlist_highlight.or(self.library.selected);
+        visible.filter(|&row| !self.library.is_current_folder_header(row))
     }
 
     pub fn next_folder_scroll(&mut self) -> Option<i32> {
-        if self.library_navigation_pending() || self.folder_step_in_flight.is_some() {
+        self.folder_scroll_at(Instant::now())
+    }
+
+    pub fn pending_native_row(&self) -> Option<u32> {
+        let step = self.folder_step_in_flight.as_ref()?;
+        step.native.then_some(step.expected)
+    }
+
+    pub fn use_rotary_for_pending_step(&self) -> bool {
+        self.rotary_browse
+            && self
+                .folder_step_in_flight
+                .as_ref()
+                .is_some_and(|step| !step.edge_step)
+    }
+
+    pub fn folder_confirmed(&self, row: u32) -> bool {
+        self.entered_folder_side.is_none()
+            && self.folder_step_in_flight.is_none()
+            && self.playlist_highlight.is_none_or(|target| target == row)
+            && self.browser_highlight() == Some(row)
+            && self.library.selected == Some(row)
+    }
+
+    fn folder_scroll_at(&mut self, now: Instant) -> Option<i32> {
+        if self.library_navigation_pending() {
             return None;
         }
+        if self.entered_folder_side.is_some() {
+            return None;
+        }
+        // Relative moves are additive. djay queues them even when feedback
+        // pauses for seconds, so elapsed time never authorises a resend.
+        if let Some(step) = &self.folder_step_in_flight {
+            // djay applies SetLibraryCurrentRow without echoing it. Allow a
+            // short window for contrary feedback before releasing a queued click.
+            if let Some(row) = self.pending_native_row() {
+                if now.saturating_duration_since(step.sent_at) >= Duration::from_millis(150) {
+                    tracing::debug!(target:"s8_browse", row, "Keeping SYSTEM ONE row without echo");
+                    self.library.selected = Some(row);
+                    if self.playlist_highlight == Some(row) {
+                        self.playlist_highlight = None;
+                    }
+                    self.folder_step_in_flight = None;
+                }
+                return None;
+            }
+            return None;
+        }
+        if self.has_track_list() {
+            return None;
+        }
+        let batch_ready = !self.system_one_browse
+            && self.rotary_browse
+            && self
+                .library
+                .selected
+                .zip(self.playlist_highlight)
+                .is_some_and(|(current, target)| current.abs_diff(target) >= ROTARY_BATCH);
+        if !batch_ready && self.playlist_send_after.is_some_and(|until| now < until) {
+            return None;
+        }
+        self.flush_playlist_scroll();
         let current = self.library.selected?;
         let target = self.playlist_highlight?;
         let direction = match target.cmp(&current) {
@@ -325,25 +462,58 @@ impl ScreenState {
             return None;
         }
 
-        // Keep the last three rows in either direction on single-step
-        // confirmation. Batch only through rows we know are in this list.
+        // Native row indexes can address edges and single steps exactly.
+        if self.system_one_browse
+            && self.browsing_playlists()
+            && (12..=128).contains(&count)
+            && self.library.rows.len() as u64 == count
+            && first == 0
+            && u64::from(last) + 1 == count
+            && self.library.rows.iter().all(|row| row.kind == "Playlist")
+        {
+            self.folder_step_in_flight = Some(FolderStep {
+                edge_step: false,
+                native: true,
+                sent_at: now,
+                expected: target,
+            });
+            return Some(target as i32 - current as i32);
+        }
+
+        // Stop a batch before the edge zone, then confirm each remaining
+        // step individually. Include headers discovered after the turn.
         let distance_to_edge = if direction > 0 {
             last.saturating_sub(current)
         } else {
             current.saturating_sub(first)
         };
+        let (guard, max_batch) = if self.direct_browse {
+            // Send the next button press immediately after the previous
+            // selection arrives. Never queue multiple relative moves.
+            (0, 1)
+        } else if self.rotary_browse {
+            (4, ROTARY_BATCH)
+        } else {
+            (3, 8)
+        };
+        let edge_step = distance_to_edge <= guard;
         let limit = current
             .abs_diff(target)
-            .min(distance_to_edge.saturating_sub(3).clamp(1, 8));
+            .min(distance_to_edge.saturating_sub(guard).clamp(1, max_batch));
         let count = (1..=limit)
             .map_while(|step| current.checked_add_signed(direction * step as i32))
-            .take_while(|&row| self.library.row(row).is_some())
+            .take_while(|&row| (first..=last).contains(&row) && self.library.row(row).is_some())
             .count() as i32;
         if count == 0 {
             return None;
         }
         let steps = count * direction;
-        self.folder_step_in_flight = current.checked_add_signed(steps);
+        self.folder_step_in_flight = Some(FolderStep {
+            edge_step,
+            native: false,
+            sent_at: now,
+            expected: current.checked_add_signed(steps)?,
+        });
         Some(steps)
     }
 
@@ -515,6 +685,597 @@ impl ScreenState {
 mod browser_tests {
     use super::*;
 
+    fn open_test_folder(selected: u32, kind: &str) -> ScreenState {
+        let mut screen = ScreenState::default();
+        screen.browser_screens[1] = true;
+        screen.enter_library_item(1, kind);
+        screen.update_library(LibraryUpdate {
+            title: Some("Disco".into()),
+            row_count: Some(3),
+            selected: Some(selected),
+            rows: (0..3)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    title: format!("List {id}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen.library_settle_until = Some(Instant::now());
+        screen
+    }
+
+    #[test]
+    fn folder_focus_is_one_shot_and_does_not_consume_the_first_turn() {
+        let mut screen = open_test_folder(0, "Folder");
+        assert_eq!(screen.browser_highlight(), Some(0));
+        assert_eq!(screen.take_folder_focus(), Some(1));
+        assert_eq!(screen.take_folder_focus(), None);
+        assert!(screen.folder_confirmed(0));
+        for row in [1, 2] {
+            screen.advance_playlist_highlight(1);
+            screen.flush_playlist_scroll();
+            assert_eq!(screen.next_folder_scroll(), Some(1));
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+            assert!(screen.folder_confirmed(row));
+        }
+        assert_eq!(screen.next_folder_scroll(), None);
+    }
+
+    #[test]
+    fn playlist_container_focus_precedes_three_right_encoder_steps() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.browser_screens[1] = true;
+        screen.library.selected = Some(6);
+        screen.enter_library_item(1, "Playlist");
+        for update in [
+            LibraryUpdate {
+                title: Some("Nested".into()),
+                ..Default::default()
+            },
+            LibraryUpdate {
+                row_count: Some(8),
+                ..Default::default()
+            },
+            LibraryUpdate {
+                selected: Some(0),
+                ..Default::default()
+            },
+        ] {
+            screen.update_library(update);
+            assert_eq!(screen.take_folder_focus(), None);
+        }
+        screen.update_library(LibraryUpdate {
+            rows: (0..8)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    title: format!("Child {id}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(screen.take_folder_focus(), Some(1));
+        for row in 0..=3 {
+            // The initial Down only transfers focus. djay repeats row zero.
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+            assert_eq!(screen.take_folder_focus(), None);
+            assert!(screen.folder_confirmed(row));
+            if row < 3 {
+                assert_eq!(screen.advance_playlist_highlight(1), 1);
+                assert_eq!(
+                    screen.folder_scroll_at(screen.playlist_send_after.unwrap()),
+                    Some(1)
+                );
+                assert_eq!(screen.next_folder_scroll(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn no_extra_down_on_back_tracks_headers_or_existing_child_selection() {
+        assert_eq!(open_test_folder(1, "Folder").take_folder_focus(), None);
+        let mut tracks = open_test_folder(0, "Playlist");
+        for item in &mut tracks.library.rows {
+            item.kind = "Track".into();
+        }
+        assert_eq!(tracks.take_folder_focus(), None);
+        assert!(tracks.has_track_list());
+        let mut screen = open_test_folder(0, "Folder");
+        screen.library.rows[0].title = "Disco".into();
+        assert_eq!(screen.take_folder_focus(), None);
+        let mut screen = open_test_folder(0, "Folder");
+        screen.library.rows[0].kind = "Track".into();
+        assert_eq!(screen.take_folder_focus(), None);
+        let mut screen = open_test_folder(0, "Folder");
+        screen.await_library_navigation(false);
+        assert_eq!(screen.take_folder_focus(), None);
+    }
+
+    #[test]
+    fn stalled_folder_recovers_and_never_opens_an_unconfirmed_row() {
+        let mut screen = ScreenState::default();
+        screen.update_library(LibraryUpdate {
+            title: Some("Playlists".into()),
+            row_count: Some(10),
+            selected: Some(0),
+            rows: (0..10)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Folder".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        screen.advance_playlist_highlight(4);
+        assert_eq!(screen.folder_scroll_at(start), Some(4));
+        screen.update_library(LibraryUpdate {
+            selected: Some(1),
+            ..Default::default()
+        });
+        assert!(!screen.folder_confirmed(1));
+        assert_eq!(screen.folder_scroll_at(at(499)), None);
+        assert_eq!(screen.folder_scroll_at(at(5000)), None);
+        assert_eq!(screen.browser_highlight(), Some(4));
+        screen.update_library(LibraryUpdate {
+            selected: Some(4),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(4));
+    }
+
+    fn rotary_list() -> ScreenState {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(24),
+            selected: Some(1),
+            rows: (0..24)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen
+    }
+
+    #[test]
+    fn delayed_playlist_feedback_never_duplicates_the_25_step_turn() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(0),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        // Milliseconds after the first send from the S8 trace, including a 1.403 s gap.
+        let replies = [
+            7, 158, 309, 460, 1714, 1915, 2066, 2318, 3521, 4023, 4175, 4326, 4477, 5631, 5782,
+            5933, 6085, 7488, 7640, 7791, 7942, 8995, 9147, 9298, 9449,
+        ];
+        screen.advance_playlist_highlight(4);
+        let start = screen.playlist_send_after.unwrap();
+        let mut total = screen.folder_scroll_at(start).unwrap();
+        screen.advance_playlist_highlight(21);
+        let mut confirmed = 0;
+        for ms in 1..=12000 {
+            if replies.get(confirmed) == Some(&ms) {
+                confirmed += 1;
+                screen.update_library(LibraryUpdate {
+                    selected: Some(confirmed as u32),
+                    ..Default::default()
+                });
+            }
+            if let Some(steps) = screen.folder_scroll_at(start + Duration::from_millis(ms)) {
+                assert_eq!(total, confirmed as i32);
+                total += steps;
+            }
+            assert_eq!(screen.browser_highlight(), Some(25));
+            assert_eq!(screen.folder_confirmed(25), confirmed == 25);
+        }
+        assert_eq!(total, 25);
+    }
+
+    #[test]
+    fn reverse_during_silence_waits_for_the_original_move() {
+        let mut screen = rotary_list();
+        screen.advance_playlist_highlight(4);
+        let start = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(start), Some(4));
+        screen.advance_playlist_highlight(-2);
+        screen.flush_playlist_scroll();
+        assert_eq!(
+            screen.folder_scroll_at(start + Duration::from_secs(10)),
+            None
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(5),
+            ..Default::default()
+        });
+        // The first four rows use single-step edge protection.
+        for row in [4, 3] {
+            assert_eq!(screen.next_folder_scroll(), Some(-1));
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+        }
+        assert!(screen.folder_confirmed(3));
+        assert_eq!(screen.next_folder_scroll(), None);
+    }
+
+    #[test]
+    fn short_rotary_turns_coalesce_reversals_before_sending() {
+        let mut screen = rotary_list();
+        screen.advance_playlist_highlight(3);
+        screen.advance_playlist_highlight(-1);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(
+            screen.folder_scroll_at(ready - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(screen.folder_scroll_at(ready), Some(2));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_secs(8)),
+            None
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(3),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(3));
+    }
+
+    #[test]
+    fn default_playlist_scroll_stays_on_row_twenty_without_an_echo() {
+        let mut screen = ScreenState::default();
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(0),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        for _ in 0..20 {
+            screen.advance_playlist_highlight(1);
+        }
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(20));
+        assert_eq!(screen.pending_native_row(), Some(20));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(150)),
+            None
+        );
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_secs(4)),
+            None
+        );
+        assert!(screen.folder_confirmed(20));
+        screen.advance_playlist_highlight(-20);
+        screen.flush_playlist_scroll();
+        assert_eq!(screen.next_folder_scroll(), Some(-20));
+        assert_eq!(screen.pending_native_row(), Some(0));
+    }
+
+    #[test]
+    fn default_uses_relative_steps_for_incomplete_playlist_cache() {
+        let mut screen = ScreenState::default();
+        screen.library = rotary_list().library;
+        screen.library.rows.pop();
+        screen.advance_playlist_highlight(12);
+        screen.flush_playlist_scroll();
+        assert_eq!(screen.next_folder_scroll(), Some(8));
+        assert_eq!(screen.pending_native_row(), None);
+        assert!(!screen.use_rotary_for_pending_step());
+    }
+
+    #[test]
+    fn native_request_keeps_unacknowledged_row_and_accepts_desktop_changes() {
+        let mut screen = ScreenState::default();
+        screen.library = rotary_list().library;
+        screen.advance_playlist_highlight(12);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(12));
+        assert_eq!(screen.pending_native_row(), Some(13));
+        screen.update_library(LibraryUpdate {
+            selected: Some(13),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(13));
+        screen.advance_playlist_highlight(-8);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(-8));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_secs(3)),
+            None
+        );
+        assert!(screen.folder_confirmed(5));
+        assert_eq!(screen.next_folder_scroll(), None);
+        screen.advance_playlist_highlight(1);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(1));
+        assert_eq!(screen.pending_native_row(), Some(6));
+        screen.update_library(LibraryUpdate {
+            selected: Some(5),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(5));
+    }
+
+    #[test]
+    fn native_scroll_preserves_new_turn_during_echo_window() {
+        let mut screen = ScreenState::default();
+        screen.library = rotary_list().library;
+        screen.advance_playlist_highlight(22);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(22));
+        assert_eq!(screen.pending_native_row(), Some(23));
+        screen.advance_playlist_highlight(-3);
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(151)),
+            None
+        );
+        assert_eq!(screen.browser_highlight(), Some(20));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(170)),
+            Some(-3)
+        );
+    }
+
+    #[test]
+    fn direct_browse_moves_on_each_confirmation_without_waiting_or_repeating() {
+        let mut screen = rotary_list();
+        screen.rotary_browse = false;
+        screen.direct_browse = true;
+        let now = Instant::now();
+        for (delta, direction, rows) in [
+            (100, 1, (2..=23).collect::<Vec<_>>()),
+            (-100, -1, (0..23).rev().collect()),
+        ] {
+            screen.advance_playlist_highlight(delta);
+            for row in rows {
+                assert_eq!(screen.folder_scroll_at(now), Some(direction));
+                assert!(!screen.use_rotary_for_pending_step());
+                assert_eq!(screen.folder_scroll_at(now + Duration::from_secs(10)), None);
+                screen.update_library(LibraryUpdate {
+                    selected: Some(row),
+                    ..Default::default()
+                });
+            }
+            assert_eq!(screen.folder_scroll_at(now), None);
+        }
+    }
+
+    #[test]
+    fn turn_of_22_rows_finishes_with_four_step_djay_limit() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(0),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen.advance_playlist_highlight(22);
+        let mut now = screen.playlist_send_after.unwrap() - Duration::from_millis(30);
+        let mut sent = Vec::new();
+        for row in 0..=22 {
+            if row > 0 {
+                now += Duration::from_millis(151);
+                screen.update_library(LibraryUpdate {
+                    selected: Some(row),
+                    ..Default::default()
+                });
+            }
+            if let Some(steps) = screen.folder_scroll_at(now) {
+                assert_eq!(sent.iter().sum::<i32>(), row as i32);
+                sent.push(steps);
+            }
+            assert_eq!(screen.folder_scroll_at(now), None);
+            assert_eq!(screen.browser_highlight(), Some(22));
+        }
+        assert_eq!(sent, [4, 4, 4, 4, 4, 2]);
+        assert!(screen.folder_confirmed(22));
+        assert_eq!(screen.folder_scroll_at(now + Duration::from_secs(14)), None);
+    }
+
+    #[test]
+    fn rapid_turns_cannot_repeat_an_unconfirmed_edge_step() {
+        for (start, dir, end) in [(18, 1, 23), (5, -1, 0)] {
+            let mut screen = rotary_list();
+            screen.library.selected = Some(start);
+            screen.advance_playlist_highlight(dir * 100);
+            screen.flush_playlist_scroll();
+            let mut now = Instant::now();
+            for offset in 1..=5 {
+                assert_eq!(screen.folder_scroll_at(now), Some(dir));
+                assert_eq!(screen.use_rotary_for_pending_step(), offset == 1);
+                if offset > 1 {
+                    now += Duration::from_secs(8);
+                    screen.flush_playlist_scroll();
+                    assert_eq!(screen.folder_scroll_at(now), None);
+                }
+                screen.update_library(LibraryUpdate {
+                    selected: Some(start.checked_add_signed(dir * offset).unwrap()),
+                    ..Default::default()
+                });
+            }
+            assert!(screen.folder_confirmed(end));
+            assert_eq!(screen.advance_playlist_highlight(dir * 50), 0);
+            assert_eq!(screen.folder_scroll_at(now), None);
+            assert_eq!(screen.advance_playlist_highlight(-dir), 1);
+            screen.flush_playlist_scroll();
+            assert_eq!(screen.folder_scroll_at(now), Some(-dir));
+        }
+    }
+
+    #[test]
+    fn header_arriving_after_turn_cannot_be_entered_by_a_batch() {
+        let mut screen = rotary_list();
+        screen.library.selected = Some(19);
+        screen.library.title = "Parent".into();
+        screen.advance_playlist_highlight(50);
+        screen.library.rows[23].title = "Parent".into();
+        screen.flush_playlist_scroll();
+        for row in 20..=22 {
+            assert_eq!(screen.next_folder_scroll(), Some(1));
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+        }
+        assert_eq!(screen.next_folder_scroll(), None);
+        assert_eq!(screen.browser_highlight(), Some(22));
+    }
+
+    #[test]
+    fn fast_turn_from_29_to_49_follows_djay_at_151ms_intervals() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(29),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen.advance_playlist_highlight(5);
+        let mut now = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(now), Some(4));
+        screen.advance_playlist_highlight(15);
+        for row in 30..=49 {
+            now += Duration::from_millis(151);
+            assert_eq!(screen.folder_scroll_at(now), None);
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+            assert_eq!(screen.browser_highlight(), Some(49));
+            let expected = if (45..49).contains(&row) {
+                Some(1)
+            } else if (row - 29) % 4 == 0 && row < 45 {
+                Some(4)
+            } else {
+                None
+            };
+            assert_eq!(screen.folder_scroll_at(now), expected);
+            assert_eq!(screen.folder_confirmed(49), row == 49);
+        }
+    }
+
+    #[test]
+    fn playlist_turns_coalesce_and_keep_the_target_during_slow_feedback() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(20),
+            selected: Some(2),
+            rows: (0..20)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(screen.advance_playlist_highlight(12), 12);
+        assert_eq!(screen.browser_highlight(), Some(14));
+        screen.advance_playlist_highlight(-2);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(
+            screen.folder_scroll_at(ready - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(screen.folder_scroll_at(ready), Some(8));
+        screen.update_library(LibraryUpdate {
+            selected: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(screen.browser_highlight(), Some(12));
+        assert!(!screen.folder_confirmed(4));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(1500)),
+            None
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(10),
+            ..Default::default()
+        });
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(1600)),
+            Some(2)
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(12),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(12));
+        screen.advance_playlist_highlight(-3);
+        screen.advance_playlist_highlight(3);
+        assert_eq!(
+            screen.folder_scroll_at(screen.playlist_send_after.unwrap()),
+            None
+        );
+        assert!(screen.folder_confirmed(12));
+    }
+
     #[test]
     fn folder_scroll_fetches_an_uncached_row_before_moving() {
         let mut screen = ScreenState::default();
@@ -582,6 +1343,7 @@ mod browser_tests {
             ..Default::default()
         });
         assert_eq!(screen.advance_playlist_highlight(4), 4);
+        screen.flush_playlist_scroll();
         assert_eq!(screen.next_folder_scroll(), Some(1));
         assert_eq!(screen.next_folder_scroll(), None);
         screen.update_library(LibraryUpdate {

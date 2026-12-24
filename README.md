@@ -28,7 +28,7 @@ to djay, or copy it into `~/Music/djay/MIDI Mappings/`. Then select
 your existing mappings untouched.
 
 The [included profile](profiles/Kontrol%20S8%20Bridge.djayMidiMapping) has
-396 control entries and 28 explicit output entries, including assignments
+412 control entries and 28 explicit output entries, including assignments
 repeated across decks.
 
 ## Build and run
@@ -38,6 +38,16 @@ Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and En
 ```sh
 cargo run --release --bin s8-djay-bridge
 ```
+
+### Optional S8 controller test
+
+To reproduce the controller test, build the debug binary with
+`cargo build --locked --bin s8-djay-bridge`, select the separate
+`profiles/S8-Slider-Test.djayMidiMapping` in djay and run
+`./Test-System-One.command`. This enables the CC71 rotary fallback and
+saves a diagnostic log under `target/`. The test mapping omits the standard
+mapping’s 16 stem solo assignments. Use the standard mapping and normal
+launch command above for everyday use. Both modes support direct playlist selection.
 
 ### Optional GPU rendering on macOS
 
@@ -92,6 +102,14 @@ bridge builds a partial overview from the tiles it receives, so sections can
 remain blank until you play or seek through them.
 
 The app initializes its MIDI ports before waiting for a connected controller. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
+
+### Playlist browsing
+
+For fully cached lists of 12–128 playlists without a folder header, the bridge
+sends the destination row directly to djay when you stop turning Browse.
+The S8 keeps that selection even if djay sends no confirmation. Other folder
+lists use relative moves. An expanded folder can open as you scroll onto it.
+Press Back to collapse it.
 
 ### Browser limitations
 

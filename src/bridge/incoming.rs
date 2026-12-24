@@ -278,7 +278,26 @@ impl Bridge {
                         self.last_library_viewport = None;
                         self.pending_folder_entry = None;
                     }
+                    // Keep a queued click alive while djay is catching up, but
+                    // don't extend the timeout for duplicate selection reports.
+                    let previous = self.ui.library.selected;
+                    let report_selection = update.selected.is_some() || update.title.is_some()
+                        || update.row_count.is_some() || update.rows.iter().any(|row| row.id == 0);
                     self.ui.update_library(update);
+                    if report_selection && self.ui.browser_screens.contains(&true) {
+                        let library = &self.ui.library;
+                        tracing::debug!(target: "s8_browse",
+                            selected = ?library.selected, count = ?library.row_count,
+                            first_kind = ?library.row(0).map(|row| row.kind.as_str()),
+                            first_is_header = library.is_current_folder_header(0),
+                            highlight = ?self.ui.browser_highlight(), "Library selection state");
+                    }
+                    if previous != self.ui.library.selected
+                        && let Some((_, row, started)) = &mut self.pending_folder_entry
+                        && self.ui.browser_highlight() == Some(*row)
+                    {
+                        *started = std::time::Instant::now();
+                    }
                 }
                 midi::Feedback::Artwork { index, bytes } => {
                     self.ui.update_browser_artwork(index, &bytes);

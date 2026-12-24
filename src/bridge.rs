@@ -73,6 +73,23 @@ struct Bridge {
     deleted_hot_cues: [u8; 4],
 }
 pub(crate) fn run() -> Result<()> {
+    // The stock mapping has Up/Down buttons. CC71 is only available
+    // on the rotary-enabled mappings used by the controller launcher.
+    let rotary_fallback = std::env::args_os().any(|arg| arg == "--system-one-browse");
+    let direct_browse = !rotary_fallback
+        && (std::env::args_os().any(|arg| arg == "--direct-browse")
+            || std::env::var("S8_DIRECT_BROWSE").as_deref() == Ok("1"));
+    let legacy_rotary = !rotary_fallback
+        && !direct_browse
+        && std::env::var("S8_ROTARY_BROWSE").as_deref() == Ok("1");
+    let rotary_browse = rotary_fallback || legacy_rotary;
+    let system_one_browse = !direct_browse && !legacy_rotary;
+    if std::env::args_os().any(|arg| arg == "--check-browse-mode") {
+        eprintln!(
+            "SYSTEM ONE selection={system_one_browse}, CC71={rotary_browse}, single buttons={direct_browse}"
+        );
+        return Ok(());
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -132,7 +149,10 @@ pub(crate) fn run() -> Result<()> {
         .map_err(anyhow::Error::msg)
         .context("creating controller screen views")?;
     let events = encdr.events().clone();
-    let ui = skia_screen::ScreenState::default();
+    let mut ui = skia_screen::ScreenState::default();
+    ui.system_one_browse = system_one_browse;
+    ui.direct_browse = direct_browse;
+    ui.rotary_browse = rotary_browse;
     let (comments_tx, comments_rx) = bounded(1);
     thread::spawn(move || {
         let _ = comments_tx.send(track_comments::load());
