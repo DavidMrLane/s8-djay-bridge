@@ -10,9 +10,9 @@ Use the Traktor Kontrol S8 with djay Pro on macOS. Mix with the S8’s hardware 
 
 ## S5 and D2 hardware testers wanted
 
-Have a **Traktor Kontrol S5** or **one or two Kontrol D2s** and run djay Pro on macOS? Please try this branch. The automated tests pass, and we need reports from physical units.
+Have a **Traktor Kontrol S5** or **one or two Kontrol D2s** and run djay Pro on macOS? Support for these controllers is experimental. The automated tests pass, and we need reports from physical units.
 
-Check out `test/kontrol-s5-d2`, then follow the MIDI mapping and build instructions below. If you have two D2s, plug both in before starting the bridge.
+Follow the MIDI mapping and build instructions below. If you have two D2s, plug both in before starting the bridge.
 
 - **S5** — Check that both screens update. Try the Browse and Loop controls listed below, the transport and pads, and the mixer controls and button LEDs. Check that Remix opens the sampler and Shift + Remix opens Stems. Verify the mute and solo pads on each deck layer. Check that each channel meter follows its own deck while Cue and Filter LEDs stay in sync.
 - **One D2** — Check that the screen, controls, and pad LEDs follow the selected deck as you cycle through A–D. Try scrubbing with the touchstrip on each deck.
