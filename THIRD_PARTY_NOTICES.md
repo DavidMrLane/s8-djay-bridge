@@ -52,3 +52,11 @@ The layout of `src/skia_screen.rs` is informed by the S8 deck layouts in
 The browser screen is a separate Skia port of the reference's S8 list layout
 and columns, adapted to SYSTEM ONE library telemetry. No QML source or image
 assets from that repository are included here.
+
+## Kontrol S5 hardware layout
+
+The S5 descriptor uses HID report positions and LED offsets documented in
+[varyform/kontrol-s5, S5Layout](https://github.com/varyform/kontrol-s5/blob/73fb128b5105cb061435a3f8f4dcb8235166cab5/Sources/S5Kit/Layout.swift),
+which credits [Serveny’s S5 HID notes](https://github.com/Serveny/mixxx-traktor-s5-mapping/blob/main/docs/hid-reports.md).
+The descriptor retains Encdr 0.9.18’s S5 USB interfaces, screen definitions
+and device quirks. Control names reflect the bridge’s djay assignments.

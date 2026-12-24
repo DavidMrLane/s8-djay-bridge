@@ -2,13 +2,23 @@
 
 Use the Traktor Kontrol S8 with djay Pro on macOS. Mix with the S8’s hardware controls and LED feedback, and see live waveforms, track details, and the djay library on its two built-in screens.
 
-**Kontrol S5 or D2 owner?** Try the experimental [S5 and D2 hardware-test branch](https://github.com/DavidMrLane/s8-djay-bridge/tree/test/kontrol-s5-d2#s5-and-d2-hardware-testers-wanted) and tell us how it works on your setup.
-
 ## Demo
 
 [![Watch the Traktor Kontrol S8 and djay Pro bridge demo on YouTube](https://i.ytimg.com/vi/pS3GRXySgPM/hqdefault.jpg)](https://youtu.be/pS3GRXySgPM)
 
 **Connection warning:** starting the bridge unloads the decks and/or changes djay's audio routing, including during passive connection. Start with empty decks and verify routing before a set. The app refuses to create the RANE endpoints if a matching SYSTEM ONE endpoint is already present.
+
+## S5 and D2 hardware testers wanted
+
+Have a **Traktor Kontrol S5** or **one or two Kontrol D2s** and run djay Pro on macOS? Support for these controllers is experimental. The automated tests pass, and we need reports from physical units.
+
+Follow the MIDI mapping and build instructions below. If you have two D2s, plug both in before starting the bridge.
+
+- **S5** — Check that both screens update. Try the Browse and Loop controls listed below, the transport and pads, and the mixer controls and button LEDs. Check that Remix opens the sampler and Shift + Remix opens Stems. Verify the mute and solo pads on each deck layer. Check that each channel meter follows its own deck while Cue and Filter LEDs stay in sync.
+- **One D2** — Check that the screen, controls, and pad LEDs follow the selected deck as you cycle through A–D. Try scrubbing with the touchstrip on each deck.
+- **Two D2s** — Check that the left unit controls A/C and the right unit controls B/D. Try switching decks, browsing, and loading on each side. Check that each touchstrip controls only its own deck. If the units come up swapped, try `S8_SWAP_D2_SIDES=1` and let us know.
+
+Please report what works and what doesn’t. Include your controller setup, macOS and djay Pro versions, and the steps to reproduce any issues. Startup logs are helpful if a controller or screen doesn’t connect. [Report hardware test results](https://github.com/DavidMrLane/s8-djay-bridge/issues/new)
 
 ## Install the djay MIDI mapping
 
@@ -18,16 +28,26 @@ to djay, or copy it into `~/Music/djay/MIDI Mappings/`. Then select
 your existing mappings untouched.
 
 The [included profile](profiles/Kontrol%20S8%20Bridge.djayMidiMapping) has
-396 control entries and 28 explicit output entries, including assignments
+412 control entries and 28 explicit output entries, including assignments
 repeated across decks.
 
 ## Build and run
 
-Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and Encdr Skia 0.9.18 from crates.io. Skia draws both 480×272 displays on one canvas.
+Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and Encdr Skia 0.9.19 from crates.io. Skia draws both 480×272 displays on one canvas.
 
 ```sh
 cargo run --release --bin s8-djay-bridge
 ```
+
+### Optional S8 controller test
+
+To reproduce the controller test, build the debug binary with
+`cargo build --locked --bin s8-djay-bridge`, select the separate
+`profiles/S8-Slider-Test.djayMidiMapping` in djay and run
+`./Test-System-One.command`. This enables the CC71 rotary fallback and
+saves a diagnostic log under `target/`. The test mapping omits the standard
+mapping’s 16 stem solo assignments. Use the standard mapping and normal
+launch command above for everyday use. Both modes support direct playlist selection.
 
 ### Optional GPU rendering on macOS
 
@@ -42,6 +62,28 @@ cargo run --release --bin s8-djay-bridge
 Encdr Skia finds MoltenVK automatically in the standard Homebrew locations.
 Look for `Skia GPU acceleration initialized successfully via Vulkan` at startup.
 If GPU initialization fails, the bridge falls back to CPU rendering.
+
+### Experimental Kontrol S5 and D2 support
+
+The bridge supports one Kontrol S8, one S5, or up to two D2s. Run it the same
+way for all three and select the **Kontrol S8 Bridge** MIDI mapping in djay.
+The S5 uses the project’s `descriptors/ni_kontrol_s5.json` override. The D2
+uses Encdr’s built-in descriptor. Both still need physical testing with this bridge.
+
+- **S5** uses both screens and the usual A/C and B/D deck layers. Turn Browse
+  to navigate and press it to select. View toggles the browser. Turn Loop
+  to change loop length in deck view and press it to toggle looping.
+  In a track list, turn Loop to sort, press Settings while the sort menu
+  is visible to reverse the order, or press the right performance mode
+  button to preview. The left performance mode button selects Auto Loop pads.
+  **Shift + Remix** opens Stems mode. Pads 1–4 toggle Vocal, Harmonic, Bass
+  and Drums, and pads 5–8 solo those stems. **Remix** opens the sampler.
+  Channel meters use djay’s VU feedback alongside the Cue and Filter LEDs.
+- **D2** follows the selected djay deck on its own screen. With two D2s
+  connected at startup, the left unit controls A/C and the right unit B/D.
+  The Deck button toggles between the two decks on that unit. With one D2 it
+  cycles A–D. If the units are assigned to the wrong sides, start the bridge
+  with `S8_SWAP_D2_SIDES=1`. Set up audio output separately in djay.
 
 ### Experimental four-deck display telemetry
 
@@ -59,16 +101,38 @@ has sometimes supplied no complete overview for C and D. In that case, the
 bridge builds a partial overview from the tiles it receives, so sections can
 remain blank until you play or seek through them.
 
-The app initializes its MIDI ports before waiting for a connected S8. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
+The app initializes its MIDI ports before waiting for a connected controller. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
 
-### Browser limitations
+### Library browsing
 
-The S8 browser mirrors the library data djay sends over SYSTEM ONE MIDI SysEx.
-djay sends the row count, selection, and row contents in separate updates. The
-bridge requests more rows as you scroll, so large folders and playlists can show
-blank rows while those requests are being answered. Selection and folder changes
-can also appear on the desktop before the S8 gets the updates it needs to show
-the new list. The S8 browser's responsiveness depends on that feed.
+The S8 shows library information from djay Pro over the SYSTEM ONE protocol.
+The highlight moves immediately as you turn the Browse knob.
+
+- Hold **Shift** and turn **Browse** when sorting tracks by Title, Artist,
+  Genre or Comment. Each click jumps to the first track of the next or
+  previous initial in the displayed order. Numbers, symbols and blanks share
+  a group. Genre and Comment use the local djay library when the title and
+  artist identify an unambiguous value.
+- When sorted by BPM, **Shift + Browse** jumps between whole BPM groups,
+  skipping gaps. For example, 120.0 through 120.99 belong to the 120 group.
+- When sorted by Key, **Shift + Browse** jumps by the full key, so 5d and
+  5m are separate groups.
+
+The destination letter, BPM or key appears briefly in the centre of the active
+screen. Other sorts keep normal scrolling.
+
+- Once the bridge has received every row in a list containing only playlists,
+  it can tell djay to jump straight to the highlighted playlist, skipping the
+  playlists in between.
+- Other lists use relative scrolling, so the desktop selection may take a
+  moment to catch up.
+- An expanded folder can open automatically when you reach it. Press Back
+  to collapse it.
+
+**Known limitations**
+
+In large folders and playlists, some rows may briefly appear blank while
+the S8 waits for djay to send their contents.
 
 ## Features
 
@@ -134,6 +198,8 @@ and protobuf field decoding from that work under its MIT license.
 [SYSTEM ONE telemetry proof of concept](https://github.com/kyleawayan/djay-pro-bridge/tree/poc/system-one-telemetry) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 S8 input report and control facts were checked against [kontrol-s8-protocol](https://github.com/gusgustavodj/kontrol-s8-protocol) and [kontrol-s8-mixxx-mappings](https://github.com/gusgustavodj/kontrol-s8-mixxx-mappings). The channel VU report layout was verified on the S8. [Encdr S8 LED mapping notes](https://github.com/RufusIbiza/Encdr/blob/v0.9.18/s8_discovery/LED_MAPPING_STATUS.md)
+
+Thanks to [varyform](https://github.com/varyform) for documenting and testing the S5 hardware layout in [kontrol-s5](https://github.com/varyform/kontrol-s5). We used that work to correct the bridge’s S5 control mappings and LED reports and to add channel VU meters.
 
 The screen renderer places deck metadata beside artwork and draws separate overview and detailed waveforms with playback and beat-grid overlays. [SYSTEM ONE Inspector](https://github.com/kyleawayan/djay-pro-bridge/blob/poc/system-one-telemetry/Sources/SystemOneInspector/DashboardWindow.swift)
 

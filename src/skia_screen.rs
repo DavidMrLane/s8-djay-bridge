@@ -1,12 +1,26 @@
-use crate::performer;
 use crate::telemetry::{DeckUpdate, LibrarySnapshot, LibrarySort, LibraryUpdate};
 use crate::track_comments::TrackComments;
+use crate::{controller::Controller, performer};
 use encdr_skia::{
     Canvas, Color, Data, Font, FontMgr, FontStyle, Image, Paint, PaintStyle, PathBuilder, Rect,
-    RuntimeEffect, SkiaDualScreenView, SkiaGpuContext, Typeface,
+    RuntimeEffect, SkiaDualScreenView, SkiaGpuContext, SkiaScreenView, Typeface,
 };
-use std::{collections::HashMap, sync::{Arc, OnceLock}};
 use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
+
+mod browser;
+mod jumps;
+pub use jumps::JumpMove;
+mod deck;
+mod drawing;
+mod waveform;
+use browser::*;
+use deck::*;
+use drawing::*;
+use waveform::*;
 
 const SCREEN_W: f32 = 480.0;
 const SCREEN_H: f32 = 272.0;
@@ -24,6 +38,17 @@ pub enum DeckAdjustment {
     Key,
 }
 
+// A CC71 request for 22 rows produced only four selection updates in djay.
+// Never wait for a larger move than the controller feed has confirmed.
+const ROTARY_BATCH: u32 = 4;
+
+struct FolderStep {
+    edge_step: bool,
+    native: bool,
+    sent_at: Instant,
+    expected: u32,
+}
+
 pub struct ScreenState {
     pub browser_screens: [bool; 2],
     pub browser_sort_menu: [bool; 2],
@@ -33,6 +58,7 @@ pub struct ScreenState {
     pub deck_adjustment: [Option<DeckAdjustment>; 2],
     detail_zoom: [usize; 2],
     pub decks: [DeckUpdate; 4],
+    telemetry_covers: [Option<Image>; 4],
     pub deck_covers: [Option<Image>; 4],
     pub performer_decks: [performer::DeckDisplay; 4],
     pub performer_palette: Option<Box<[[u8; 3]; 256]>>,
@@ -40,17 +66,26 @@ pub struct ScreenState {
     pub library: LibrarySnapshot,
     browser_artwork: HashMap<u32, Image>,
     row_covers: HashMap<u32, Image>,
+    jump_popup: Option<jumps::Popup>,
+    pub jump_turn: Option<jumps::JumpTurn>,
     playlist_highlight: Option<u32>,
-    folder_step_in_flight: Option<u32>,
+    playlist_send_after: Option<Instant>,
+    pub rotary_browse: bool,
+    pub direct_browse: bool,
+    pub system_one_browse: bool,
+    folder_step_in_flight: Option<FolderStep>,
     leaving_library_count: Option<Option<u64>>,
     library_count_before_title: bool,
     opening_playlist: bool,
+    entered_folder_side: Option<usize>,
     library_settle_until: Option<Instant>,
     pub track_comments: TrackComments,
 }
 
-pub struct ScreenPair {
-    view: SkiaDualScreenView,
+pub enum ControllerScreens {
+    Dual(SkiaDualScreenView),
+    Single(SkiaScreenView),
+    Pair(SkiaScreenView, SkiaScreenView),
 }
 
 impl Default for ScreenState {
@@ -64,6 +99,7 @@ impl Default for ScreenState {
             deck_adjustment: [None; 2],
             detail_zoom: [2; 2],
             decks: std::array::from_fn(|_| DeckUpdate::default()),
+            telemetry_covers: Default::default(),
             deck_covers: std::array::from_fn(|_| None),
             performer_decks: std::array::from_fn(|_| performer::DeckDisplay::default()),
             performer_palette: None,
@@ -71,11 +107,18 @@ impl Default for ScreenState {
             library: LibrarySnapshot::default(),
             browser_artwork: HashMap::new(),
             row_covers: HashMap::new(),
+            jump_popup: None,
+            jump_turn: None,
             playlist_highlight: None,
+            playlist_send_after: None,
+            rotary_browse: false,
+            direct_browse: false,
+            system_one_browse: true,
             folder_step_in_flight: None,
             leaving_library_count: None,
             library_count_before_title: false,
             opening_playlist: false,
+            entered_folder_side: None,
             library_settle_until: None,
             track_comments: TrackComments::default(),
         }
@@ -83,11 +126,34 @@ impl Default for ScreenState {
 }
 
 impl ScreenState {
+    // MIDI reuses the same Arc while the artwork is unchanged.
+    pub fn update_deck(&mut self, index: usize, update: DeckUpdate) {
+        let old = &self.decks[index].artwork;
+        let new = &update.artwork;
+        if !matches!((old,new),(Some(a),Some(b)) if Arc::ptr_eq(a,b)) {
+            self.telemetry_covers[index] = new
+                .as_ref()
+                .and_then(|bytes| Image::from_encoded(Data::new_copy(bytes.as_slice())));
+        }
+        self.decks[index] = update;
+    }
+
+    fn cover(&self, index: usize) -> Option<&Image> {
+        if self.decks[index].artwork.is_some() {
+            self.telemetry_covers[index].as_ref()
+        } else {
+            self.deck_covers[index].as_ref()
+        }
+    }
+
     pub fn has_track_list(&self) -> bool {
-        !self.library_navigation_pending() && self.library.rows.iter().any(|row| row.kind == "Track")
+        !self.library_navigation_pending()
+            && self.library.rows.iter().any(|row| row.kind == "Track")
     }
 
     pub fn refresh_sorted_library(&mut self) {
+        self.jump_popup = None;
+        self.jump_turn = None;
         self.playlist_highlight = None;
         self.folder_step_in_flight = None;
         self.library.rows.clear();
@@ -100,14 +166,18 @@ impl ScreenState {
 
     pub fn update_browser_artwork(&mut self, index: u32, bytes: &[u8]) {
         if let Some(image) = Image::from_encoded(Data::new_copy(bytes)) {
-            let Ok(mut surface) = SkiaGpuContext::cpu().create_surface(25, 25) else { return };
+            let Ok(mut surface) = SkiaGpuContext::cpu().create_surface(25, 25) else {
+                return;
+            };
             surface.canvas().clear(Color::TRANSPARENT);
             draw_cover(surface.canvas(), &image, Rect::from_wh(25.0, 25.0));
             let cover = surface.image_snapshot();
             self.browser_artwork.insert(index, cover.clone());
             for row in &self.library.rows {
                 if row.art_index == Some(index) {
-                    self.row_covers.entry(row.id).or_insert_with(|| cover.clone());
+                    self.row_covers
+                        .entry(row.id)
+                        .or_insert_with(|| cover.clone());
                 }
             }
         } else {
@@ -116,9 +186,16 @@ impl ScreenState {
     }
 
     pub fn update_library(&mut self, mut update: LibraryUpdate) {
-        let title_changed = update.title.as_ref().is_some_and(|title| *title != self.library.title);
+        let title_changed = update
+            .title
+            .as_ref()
+            .is_some_and(|title| *title != self.library.title);
         if let Some(old_count) = self.leaving_library_count {
-            if !title_changed && !update.row_count.is_some_and(|count| Some(count) != old_count) {
+            if !title_changed
+                && !update
+                    .row_count
+                    .is_some_and(|count| Some(count) != old_count)
+            {
                 return;
             }
             self.leaving_library_count = None;
@@ -133,7 +210,8 @@ impl ScreenState {
                 // when the title change invalidates the previous snapshot.
                 update.row_count = update.row_count.or(self.library.row_count);
                 update.selected = update.selected.or(self.library.selected);
-                if self.opening_playlist && update.rows.is_empty()
+                if self.opening_playlist
+                    && update.rows.is_empty()
                     && self.library.rows.iter().all(|row| row.kind == "Track")
                 {
                     update.rows = std::mem::take(&mut self.library.rows);
@@ -154,39 +232,95 @@ impl ScreenState {
             if !same_track {
                 self.row_covers.remove(&row.id);
             }
-            if let Some(cover) = row.art_index.and_then(|index| self.browser_artwork.get(&index)) {
-                self.row_covers.entry(row.id).or_insert_with(|| cover.clone());
+            if let Some(cover) = row
+                .art_index
+                .and_then(|index| self.browser_artwork.get(&index))
+            {
+                self.row_covers
+                    .entry(row.id)
+                    .or_insert_with(|| cover.clone());
             }
         }
         let list_changed = title_changed
             || update.row_count.is_some_and(|count| {
-                self.library.row_count.is_some_and(|old_count| old_count != count)
+                self.library
+                    .row_count
+                    .is_some_and(|old_count| old_count != count)
             });
+        if list_changed
+            || update
+                .selected
+                .is_some_and(|row| Some(row) != self.library.selected)
+        {
+            self.jump_popup = None;
+            self.jump_turn = None;
+        }
         if list_changed {
             self.folder_step_in_flight = None;
             self.playlist_highlight = None;
         } else if let Some(row) = update.selected
-            && let Some(expected) = self.folder_step_in_flight
+            && let Some(FolderStep {
+                expected, sent_at, ..
+            }) = self.folder_step_in_flight
         {
             let between = self.library.selected.is_some_and(|previous| {
                 (previous.min(expected)..=previous.max(expected)).contains(&row)
             });
             if row == expected {
+                tracing::debug!(target:"s8_browse", row, elapsed_ms=sent_at.elapsed().as_millis(), "Folder move confirmed");
                 self.folder_step_in_flight = None;
-            } else if !between {
+            } else if !between || self.pending_native_row().is_some() {
                 self.folder_step_in_flight = None;
                 self.playlist_highlight = None;
             }
         }
         if self.folder_step_in_flight.is_none()
-            && update.selected.is_some_and(|row| self.playlist_highlight == Some(row))
+            && update
+                .selected
+                .is_some_and(|row| self.playlist_highlight == Some(row))
         {
             self.playlist_highlight = None;
         }
         self.library.apply(update);
     }
 
+    pub fn enter_library_item(&mut self, side: usize, kind: &str) {
+        self.await_library_navigation(kind == "Playlist");
+        // djay also labels playlist containers as Playlist. Decide whether
+        // to focus the first child only after the new list has arrived.
+        self.entered_folder_side = Some(side);
+    }
+
+    // djay can advertise the first child as row zero while its desktop
+    // selection is still on the parent. Moving focus onto that child does
+    // not change the reported index, so never wait for row one here.
+    pub fn take_folder_focus(&mut self) -> Option<usize> {
+        let side = self.entered_folder_side?;
+        if !self.browser_screens[side] {
+            self.entered_folder_side = None;
+            return None;
+        }
+        if self.library_navigation_pending() {
+            return None;
+        }
+        let count = self.library.row_count?;
+        if count == 0 || self.library.selected.is_some_and(|id| id != 0) || self.has_track_list() {
+            self.entered_folder_side = None;
+            return None;
+        }
+        let selected = self.library.selected?;
+        let first = self.library.row(selected)?;
+        let needs_focus =
+            first.kind == "Playlist" && !self.library.is_current_folder_header(selected);
+        self.entered_folder_side = None;
+        needs_focus.then_some(side)
+    }
+
     pub fn await_library_navigation(&mut self, opening_playlist: bool) {
+        self.jump_popup = None;
+        self.jump_turn = None;
+        self.entered_folder_side = None;
+        self.playlist_send_after = None;
         self.browser_sort_menu = [false; 2];
         self.playlist_highlight = None;
         self.folder_step_in_flight = None;
@@ -202,13 +336,28 @@ impl ScreenState {
         self.row_covers.clear();
     }
 
+    fn browsing_playlists(&self) -> bool {
+        !self.has_track_list() && self.library.rows.iter().any(|row| row.kind == "Playlist")
+    }
+
+    pub fn flush_playlist_scroll(&mut self) {
+        self.playlist_send_after = None;
+    }
+
     pub fn advance_playlist_highlight(&mut self, steps: i32) -> u32 {
+        self.jump_popup = None;
         if self.library_navigation_pending() {
             return 0;
         }
-        let Some(count) = self.library.row_count else { return 0 };
-        let Some(last) = count.checked_sub(1) else { return 0 };
-        let Some(selected) = self.playlist_highlight.or(self.library.selected)
+        let Some(count) = self.library.row_count else {
+            return 0;
+        };
+        let Some(last) = count.checked_sub(1) else {
+            return 0;
+        };
+        let Some(selected) = self
+            .playlist_highlight
+            .or(self.library.selected)
             .filter(|&row| u64::from(row) <= last)
         else {
             return 0;
@@ -230,19 +379,91 @@ impl ScreenState {
         if (steps > 0 && next <= selected) || (steps < 0 && next >= selected) || steps == 0 {
             return 0;
         }
+        // Let rapid turns and reversals settle locally before moving djay.
+        if !self.direct_browse && (self.browsing_playlists() || self.rotary_browse) {
+            let now = Instant::now();
+            // Combine a continuous gesture into one relative move. Browse
+            // presses flush the delay immediately.
+            let delay_ms = if self.rotary_browse || self.system_one_browse {
+                65
+            } else {
+                85
+            };
+            self.playlist_send_after = Some(now + Duration::from_millis(delay_ms));
+        }
         self.playlist_highlight = Some(next);
         selected.abs_diff(next)
     }
 
     pub fn browser_highlight(&self) -> Option<u32> {
-        self.playlist_highlight.or(self.library.selected)
-            .filter(|&row| !self.library.is_current_folder_header(row))
+        let visible = self.playlist_highlight.or(self.library.selected);
+        visible.filter(|&row| !self.library.is_current_folder_header(row))
     }
 
     pub fn next_folder_scroll(&mut self) -> Option<i32> {
-        if self.library_navigation_pending() || self.folder_step_in_flight.is_some() {
+        self.folder_scroll_at(Instant::now())
+    }
+
+    pub fn pending_native_row(&self) -> Option<u32> {
+        let step = self.folder_step_in_flight.as_ref()?;
+        step.native.then_some(step.expected)
+    }
+
+    pub fn use_rotary_for_pending_step(&self) -> bool {
+        self.rotary_browse
+            && self
+                .folder_step_in_flight
+                .as_ref()
+                .is_some_and(|step| !step.edge_step)
+    }
+
+    pub fn folder_confirmed(&self, row: u32) -> bool {
+        self.entered_folder_side.is_none()
+            && self.folder_step_in_flight.is_none()
+            && self.playlist_highlight.is_none_or(|target| target == row)
+            && self.browser_highlight() == Some(row)
+            && self.library.selected == Some(row)
+    }
+
+    fn folder_scroll_at(&mut self, now: Instant) -> Option<i32> {
+        if self.library_navigation_pending() {
             return None;
         }
+        if self.entered_folder_side.is_some() {
+            return None;
+        }
+        // Relative moves are additive. djay queues them even when feedback
+        // pauses for seconds, so elapsed time never authorises a resend.
+        if let Some(step) = &self.folder_step_in_flight {
+            // djay applies SetLibraryCurrentRow without echoing it. Allow a
+            // short window for contrary feedback before releasing a queued click.
+            if let Some(row) = self.pending_native_row() {
+                if now.saturating_duration_since(step.sent_at) >= Duration::from_millis(150) {
+                    tracing::debug!(target:"s8_browse", row, "Keeping SYSTEM ONE row without echo");
+                    self.library.selected = Some(row);
+                    if self.playlist_highlight == Some(row) {
+                        self.playlist_highlight = None;
+                    }
+                    self.folder_step_in_flight = None;
+                }
+                return None;
+            }
+            return None;
+        }
+        if self.has_track_list() {
+            return None;
+        }
+        let batch_ready = !self.system_one_browse
+            && self.rotary_browse
+            && self
+                .library
+                .selected
+                .zip(self.playlist_highlight)
+                .is_some_and(|(current, target)| current.abs_diff(target) >= ROTARY_BATCH);
+        if !batch_ready && self.playlist_send_after.is_some_and(|until| now < until) {
+            return None;
+        }
+        self.flush_playlist_scroll();
         let current = self.library.selected?;
         let target = self.playlist_highlight?;
         let direction = match target.cmp(&current) {
@@ -260,23 +481,62 @@ impl ScreenState {
             return None;
         }
 
-        // Keep the last three rows in either direction on single-step
-        // confirmation. Batch only through rows we know are in this list.
+        // Native row indexes can address edges and single steps exactly.
+        if self.system_one_browse
+            && self.browsing_playlists()
+            && self.library.rows.len() as u64 == count
+            && first == 0
+            && u64::from(last) + 1 == count
+            && self
+                .library
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(index, row)| row.id as usize == index && row.kind == "Playlist")
+        {
+            self.folder_step_in_flight = Some(FolderStep {
+                edge_step: false,
+                native: true,
+                sent_at: now,
+                expected: target,
+            });
+            return Some(direction * i32::try_from(target.abs_diff(current)).unwrap_or(i32::MAX));
+        }
+
+        // Stop a batch before the edge zone, then confirm each remaining
+        // step individually. Include headers discovered after the turn.
         let distance_to_edge = if direction > 0 {
             last.saturating_sub(current)
         } else {
             current.saturating_sub(first)
         };
-        let limit = current.abs_diff(target).min(distance_to_edge.saturating_sub(3).clamp(1, 8));
+        let (guard, max_batch) = if self.direct_browse {
+            // Send the next button press immediately after the previous
+            // selection arrives. Never queue multiple relative moves.
+            (0, 1)
+        } else if self.rotary_browse {
+            (4, ROTARY_BATCH)
+        } else {
+            (3, 8)
+        };
+        let edge_step = distance_to_edge <= guard;
+        let limit = current
+            .abs_diff(target)
+            .min(distance_to_edge.saturating_sub(guard).clamp(1, max_batch));
         let count = (1..=limit)
             .map_while(|step| current.checked_add_signed(direction * step as i32))
-            .take_while(|&row| self.library.row(row).is_some())
+            .take_while(|&row| (first..=last).contains(&row) && self.library.row(row).is_some())
             .count() as i32;
         if count == 0 {
             return None;
         }
         let steps = count * direction;
-        self.folder_step_in_flight = current.checked_add_signed(steps);
+        self.folder_step_in_flight = Some(FolderStep {
+            edge_step,
+            native: false,
+            sent_at: now,
+            expected: current.checked_add_signed(steps)?,
+        });
         Some(steps)
     }
 
@@ -295,9 +555,9 @@ impl ScreenState {
 
     fn library_navigation_pending(&self) -> bool {
         self.leaving_library_count.is_some()
-            || self.library_settle_until.is_some_and(|until| {
-                self.library.row_count.is_none() || Instant::now() < until
-            })
+            || self
+                .library_settle_until
+                .is_some_and(|until| self.library.row_count.is_none() || Instant::now() < until)
     }
 
     pub fn toggle_adjustment(&mut self, deck: usize, mode: DeckAdjustment) {
@@ -316,29 +576,62 @@ impl ScreenState {
 
     pub fn create_views(
         encdr: &encdr::Encdr,
-        device: encdr::core::event::DeviceId,
-    ) -> Result<ScreenPair, String> {
-        Ok(ScreenPair {
-            view: SkiaDualScreenView::for_device(encdr, device)?,
-        })
+        devices: [encdr::core::event::DeviceId; 2],
+        controller: Controller,
+    ) -> Result<ControllerScreens, String> {
+        match controller {
+            Controller::S8 | Controller::S5 => {
+                SkiaDualScreenView::for_device(encdr, devices[0]).map(ControllerScreens::Dual)
+            }
+            Controller::D2 => {
+                SkiaScreenView::for_device(encdr, devices[0]).map(ControllerScreens::Single)
+            }
+            Controller::D2Pair => Ok(ControllerScreens::Pair(
+                SkiaScreenView::for_device(encdr, devices[0])?,
+                SkiaScreenView::for_device(encdr, devices[1])?,
+            )),
+        }
     }
 
-    pub fn draw(&self, views: &mut ScreenPair, encdr: &encdr::Encdr) -> Result<(), String> {
+    pub fn draw(
+        &self,
+        views: &mut ControllerScreens,
+        encdr: &encdr::Encdr,
+        backlog_limit: usize,
+    ) -> Result<(), String> {
         let highlighted_row = self.browser_highlight();
-        views.view.draw(encdr, |canvas| {
+        let render = |canvas: &Canvas, first: usize, count: usize| {
             canvas.clear(Color::from_rgb(8, 11, 14));
-            for i in 0..2 {
-                let x = i as f32 * SCREEN_W;
+            for position in 0..count {
+                let i = first + position;
+                let x = position as f32 * SCREEN_W;
                 canvas.save();
                 canvas.translate((x, 0.0));
                 canvas.clip_rect(Rect::from_wh(SCREEN_W, SCREEN_H), None, None);
                 if self.browser_screens[i] {
                     if self.library_navigation_pending() {
-                        fill(canvas, 0.0, 0.0, SCREEN_W, SCREEN_H, Color::from_rgb(12, 16, 20));
+                        fill(
+                            canvas,
+                            0.0,
+                            0.0,
+                            SCREEN_W,
+                            SCREEN_H,
+                            Color::from_rgb(12, 16, 20),
+                        );
                         draw_value_overlay(canvas, "Opening list…", None);
                     } else {
-                        draw_browser(canvas, self.active_decks[i], &self.library, highlighted_row, &self.row_covers, self.browser_sort);
-                        if self.browser_sort_menu[i] {
+                        draw_browser(
+                            canvas,
+                            self.active_decks[i],
+                            &self.library,
+                            highlighted_row,
+                            &self.row_covers,
+                            self.browser_sort,
+                        );
+                        if let Some(label) = self.jump_popup_label(i, Instant::now()) {
+                            let unit = (self.browser_sort.kind == 1).then_some("BPM");
+                            draw_value_overlay(canvas, label, unit);
+                        } else if self.browser_sort_menu[i] {
                             draw_browser_sort(canvas, self.browser_sort);
                         }
                     }
@@ -355,7 +648,7 @@ impl ScreenState {
                         canvas,
                         index,
                         deck,
-                        self.deck_covers[index].as_ref(),
+                        self.cover(index),
                         &self.performer_decks[index],
                         self.performer_palette.as_deref(),
                         DETAIL_WINDOWS[self.detail_zoom[i]],
@@ -371,7 +664,8 @@ impl ScreenState {
                                     bpm.map(|bpm| format!("{bpm:.1}")),
                                     bpm.zip(percent).map(|(bpm, percent)| {
                                         let initial = bpm / (1.0 + percent / 100.0);
-                                        let tenths = (bpm * 10.0).round() - (initial * 10.0).round();
+                                        let tenths =
+                                            (bpm * 10.0).round() - (initial * 10.0).round();
                                         format!("{:+.1} BPM  ({percent:+.2}%)", tenths / 10.0)
                                     }),
                                 )
@@ -396,840 +690,648 @@ impl ScreenState {
                 }
                 canvas.restore();
             }
-        })
-    }
-}
-
-fn paint(color: Color) -> Paint {
-    let mut p = Paint::default();
-    p.set_color(color);
-    p.set_anti_alias(true);
-    p
-}
-
-fn fill(canvas: &Canvas, x: f32, y: f32, w: f32, h: f32, color: Color) {
-    canvas.draw_rect(Rect::from_xywh(x, y, w, h), &paint(color));
-}
-
-fn waveform_paint(color: Color) -> Paint {
-    thread_local! {
-        static WAVEFORM_PAINT: Paint = {
-            let mut p = paint(Color::WHITE);
-            let effect = RuntimeEffect::make_for_color_filter(
-                "
-                half4 main(half4 rgba) {
-                    half weight = smoothstep(0.04, 0.23, rgba.r - rgba.b)
-                                * smoothstep(0.12, 0.35, rgba.r - rgba.g);
-                    rgba.b -= 0.85 * weight * max(rgba.b - rgba.g, 0.0);
-                    half green = smoothstep(0.08, 0.30, rgba.g - max(rgba.r, rgba.b));
-                    rgba.rb *= 1.0 - 0.35 * green;
-                    return rgba;
-                }
-                ",
-                None,
-            ).expect("compiling waveform color correction");
-            p.set_color_filter(effect.make_color_filter(Data::new_empty(), None));
-            p
         };
-    }
-    WAVEFORM_PAINT.with(|base| {
-        let mut p = base.clone();
-        p.set_color(color);
-        p
-    })
-}
-
-fn draw_waveform_image(canvas: &Canvas, image: &Image, rect: Rect) {
-    canvas.draw_image_rect(image, None, rect, &waveform_paint(Color::WHITE));
-}
-
-fn fill_waveform(canvas: &Canvas, x: f32, y: f32, w: f32, h: f32, color: Color) {
-    canvas.draw_rect(Rect::from_xywh(x, y, w, h), &waveform_paint(color));
-}
-
-#[cfg(test)]
-#[test]
-fn waveform_correction_saturates_red_and_green() {
-    let mut surface = SkiaGpuContext::cpu().create_surface(6, 1).unwrap();
-    let source = [
-        [245, 45, 105], [35, 100, 220], [160, 45, 220],
-        [110, 215, 90], [215, 220, 40], [40, 220, 215],
-    ];
-    for (index, &[r, g, b]) in source.iter().enumerate() {
-        fill_waveform(surface.canvas(), index as f32, 0.0, 1.0, 1.0, Color::from_rgb(r, g, b));
-    }
-    let info = encdr_skia::ImageInfo::new(
-        (6, 1), encdr_skia::ColorType::RGBA8888, encdr_skia::AlphaType::Unpremul, None,
-    );
-    let mut rgba = [0; 24];
-    assert!(surface.read_pixels(&info, &mut rgba, 24, (0, 0)));
-    assert_eq!(&rgba[..2], &[245, 45]);
-    assert!((45..=65).contains(&rgba[2]));
-    assert_eq!(&rgba[4..12], &[35, 100, 220, 255, 160, 45, 220, 255]);
-    assert!(rgba[12] < 110 && rgba[14] < 90);
-    assert_eq!(rgba[13], 215);
-    assert_eq!(&rgba[16..], &[215, 220, 40, 255, 40, 220, 215, 255]);
-}
-
-fn font(size: f32) -> Font {
-    static TYPEFACE: OnceLock<Option<Typeface>> = OnceLock::new();
-    let typeface =
-        TYPEFACE.get_or_init(|| FontMgr::new().match_family_style("Arial", FontStyle::normal()));
-    let mut font = typeface
-        .as_ref()
-        .map(|face| Font::new(face.clone(), size))
-        .unwrap_or_else(|| {
-            let mut font = Font::default();
-            font.set_size(size);
-            font
-        });
-    font.set_scale_x(0.90);
-    font
-}
-
-fn text(canvas: &Canvas, value: &str, x: f32, y: f32, size: f32, color: Color) {
-    canvas.draw_str(value, (x, y), &font(size), &paint(color));
-}
-
-fn draw_value_overlay(canvas: &Canvas, label: &str, offset: Option<&str>) {
-    let value_font = font(72.0);
-    let (width, bounds) = value_font.measure_str(label, None);
-    let center_x = SCREEN_W / 2.0;
-    let center_y = SCREEN_H / 2.0;
-    let value_y = if offset.is_some() {
-        center_y - 10.0
-    } else {
-        center_y
-    };
-    let offset_font = font(18.0);
-    let offset_width = offset.map_or(0.0, |label| offset_font.measure_str(label, None).0);
-    let panel_width = width.max(offset_width) + 48.0;
-    fill(
-        canvas,
-        center_x - panel_width / 2.0,
-        center_y - 56.0,
-        panel_width,
-        112.0,
-        Color::from_argb(220, 8, 11, 14),
-    );
-    canvas.draw_str(
-        label,
-        (center_x - width / 2.0, value_y - bounds.center_y()),
-        &value_font,
-        &paint(Color::WHITE),
-    );
-    if let Some(offset) = offset {
-        canvas.draw_str(
-            offset,
-            (center_x - offset_width / 2.0, center_y + 42.0),
-            &offset_font,
-            &paint(Color::from_rgb(190, 205, 214)),
-        );
-    }
-}
-
-fn open_key(camelot: &str) -> String {
-    let Some((number, mode)) = camelot
-        .strip_suffix('A')
-        .map(|number| (number, 'm'))
-        .or_else(|| camelot.strip_suffix('B').map(|number| (number, 'd')))
-    else {
-        return camelot.to_owned();
-    };
-    match number.parse::<u8>() {
-        Ok(number @ 1..=12) => format!("{}{mode}", (number + 4) % 12 + 1),
-        _ => camelot.to_owned(),
-    }
-}
-
-fn fit_width(value: &str, width: f32, size: f32) -> String {
-    let font = font(size);
-    if font.measure_str(value, None).0 <= width {
-        return value.to_owned();
-    }
-    let budget = width - font.measure_str("…", None).0;
-    let end = value
-        .char_indices()
-        .map(|(index, _)| index)
-        .take_while(|&index| font.measure_str(&value[..index], None).0 <= budget)
-        .last()
-        .unwrap_or(0);
-    format!("{}…", &value[..end])
-}
-
-fn cue_color(deck: &DeckUpdate, id: u32) -> Color {
-    let rgb = deck.cue_colors.get(&id).copied().unwrap_or_else(|| {
-        [
-            0xffff5656, 0xff53d9ff, 0xffb77bff, 0xffffbd4a, 0xff67e184, 0xffff72ce, 0xfff5e95b,
-            0xff7f9cff,
-        ][id as usize % 8]
-    });
-    Color::from_rgb(
-        ((rgb >> 16) & 255) as u8,
-        ((rgb >> 8) & 255) as u8,
-        (rgb & 255) as u8,
-    )
-}
-
-fn triangle(canvas: &Canvas, x: f32, y: f32, color: Color, down: bool) {
-    let mut path = PathBuilder::new();
-    path.move_to((x, y));
-    if down {
-        path.line_to((x - 5.0, y - 7.0));
-        path.line_to((x + 5.0, y - 7.0));
-    } else {
-        path.line_to((x - 5.0, y + 7.0));
-        path.line_to((x + 5.0, y + 7.0));
-    }
-    path.close();
-    let mut p = paint(color);
-    p.set_style(PaintStyle::Fill);
-    canvas.draw_path(&path.detach(), &p);
-}
-
-fn draw_image(canvas: &Canvas, bytes: &Option<Arc<Vec<u8>>>, x: f32, y: f32, w: f32, h: f32) {
-    let Some(bytes) = bytes else { return };
-    let Some(image) = Image::from_encoded(Data::new_copy(bytes.as_slice())) else {
-        return;
-    };
-    draw_cover(canvas, &image, Rect::from_xywh(x, y, w, h));
-}
-
-fn draw_cover(canvas: &Canvas, image: &Image, rect: Rect) {
-    canvas.draw_image_rect(image, None, rect, &paint(Color::WHITE));
-}
-
-fn displayed_bpm(deck: &DeckUpdate, performer: &performer::DeckDisplay) -> Option<f64> {
-    deck.title.as_ref().and(performer.tempo).map(|(bpm, _)| bpm).or(deck.bpm)
-}
-
-fn displayed_bpm_percent(deck: &DeckUpdate, performer: &performer::DeckDisplay) -> Option<f64> {
-    deck.title.as_ref().and(performer.tempo).map(|(_, percent)| percent)
-        .or_else(|| deck.speed_state.map(|speed| speed * 100.0))
-        .filter(|percent| percent.is_finite() && *percent > -100.0)
-}
-
-fn deck_header_color(deck: usize) -> Color {
-    if deck < 2 { Color::WHITE } else { Color::from_rgb(56, 169, 255) }
-}
-
-fn draw_deck(
-    canvas: &Canvas,
-    index: usize,
-    d: &DeckUpdate,
-    browser_cover: Option<&Image>,
-    performer: &performer::DeckDisplay,
-    performer_palette: Option<&[[u8; 3]; 256]>,
-    detail_seconds: f64,
-    comment: Option<&str>,
-) {
-    let accent = if index % 2 == 0 {
-        Color::from_rgb(255, 157, 46)
-    } else {
-        Color::from_rgb(56, 169, 255)
-    };
-    fill(
-        canvas,
-        0.0,
-        0.0,
-        SCREEN_W,
-        SCREEN_H,
-        Color::from_rgb(15, 20, 24),
-    );
-    fill(canvas, 0.0, 0.0, SCREEN_W, 3.0, deck_header_color(index));
-    draw_image(canvas, &d.artwork, 0.0, 6.0, 54.0, 54.0);
-    if d.artwork.is_none() && let Some(cover) = browser_cover {
-        draw_cover(canvas, cover, Rect::from_xywh(0.0, 6.0, 54.0, 54.0));
-    }
-    let tx = if d.artwork.is_some() || browser_cover.is_some() { 60.0 } else { 2.0 };
-    const STATS_LEFT: f32 = 348.0;
-    const STATS_RIGHT: f32 = SCREEN_W - 2.0;
-    let title = d.title.as_deref().unwrap_or("Waiting for track");
-    let artist = d
-        .artist
-        .as_deref()
-        .unwrap_or("SYSTEM ONE telemetry connected");
-    let available = STATS_LEFT - tx - 12.0;
-    let title_size = 22.0;
-    let artist_size = 16.0;
-    let comment_size = 14.0;
-    text(
-        canvas,
-        &fit_width(title, available, title_size),
-        tx,
-        27.0,
-        title_size,
-        Color::from_rgb(242, 245, 247),
-    );
-    text(
-        canvas,
-        &fit_width(artist, available, artist_size),
-        tx,
-        49.0,
-        artist_size,
-        Color::from_rgb(155, 168, 177),
-    );
-
-    if let Some(comment) = comment {
-        text(
-            canvas,
-            &fit_width(comment, available, comment_size),
-            tx,
-            69.0,
-            comment_size,
-            Color::from_rgb(155, 168, 177),
-        );
-    }
-
-    let track_duration = d.duration.filter(|duration| duration.is_finite() && *duration > 0.0);
-    let performer_playhead = if d.waveform_chunks.is_empty() && d.title.is_some() {
-        performer.playhead_ms.map(|ms| f64::from(ms) / 1000.0)
-    } else {
-        None
-    };
-    let elapsed_seconds = performer_playhead.or_else(|| {
-        d.position.zip(track_duration).map(|(position, duration)| position * duration)
-    });
-    let elapsed = elapsed_seconds
-        .map(format_time)
-        .unwrap_or_else(|| "--:--".into());
-    let duration = d
-        .duration
-        .map(format_time)
-        .unwrap_or_else(|| "--:--".into());
-    let bpm = displayed_bpm(d, performer)
-        .map(|bpm| format!("{bpm:.1}"))
-        .unwrap_or_else(|| "—".into());
-    let percent = displayed_bpm_percent(d, performer)
-        .map(|percent| format!("{percent:+.2}%"))
-        .unwrap_or_else(|| "—".into());
-    let rows = [
-        format!("{elapsed} / {duration}"),
-        d.key.as_deref().map(open_key).unwrap_or_else(|| "—".into()),
-        bpm,
-        percent,
-    ];
-    const STATS_SIZE: f32 = 15.0;
-    let stats_font = font(STATS_SIZE);
-    for (index, value) in rows.iter().enumerate() {
-        let y = 19.0 + index as f32 * 18.0;
-        let width = stats_font.measure_str(value, None).0;
-        canvas.draw_str(
-            value,
-            (STATS_RIGHT - width, y),
-            &stats_font,
-            &paint(Color::WHITE),
-        );
-    }
-
-    fill(
-        canvas,
-        0.0,
-        OVERVIEW_TOP,
-        SCREEN_W,
-        OVERVIEW_HEIGHT,
-        Color::from_rgb(12, 16, 20),
-    );
-    if let Some(bytes) = &d.overview_waveform
-        && let Some(image) = Image::from_encoded(Data::new_copy(bytes.as_slice()))
-    {
-        draw_waveform_image(canvas, &image, Rect::from_xywh(0.0, OVERVIEW_TOP, SCREEN_W, OVERVIEW_HEIGHT));
-    }
-    if d.overview_waveform.is_none() && d.title.is_some() {
-        draw_performer_overview(canvas, performer, performer_palette, d.duration, accent);
-    }
-    if let Some(position) = performer_playhead.zip(track_duration)
-        .map(|(elapsed, duration)| elapsed / duration).or(d.position)
-    {
-        let px = position.clamp(0.0, 1.0) as f32 * SCREEN_W;
-        let mut p = paint(Color::from_rgb(255, 69, 69));
-        p.set_stroke_width(2.0);
-        canvas.draw_line((px, OVERVIEW_TOP), (px, OVERVIEW_TOP + OVERVIEW_HEIGHT), &p);
-    }
-    if let Some(duration) = d.duration.filter(|v| *v > 0.0) {
-        for (&id, &pos) in &d.cue_positions {
-            let x = (cue_seconds(d, pos).unwrap_or(pos) / duration).clamp(0.0, 1.0) as f32 * SCREEN_W;
-            triangle(canvas, x.clamp(5.0, SCREEN_W - 5.0), OVERVIEW_TOP + 8.0, cue_color(d, id), true);
-        }
-        if let Some(seconds) = d.temp_cue_position.and_then(|pos| cue_seconds(d, pos)) {
-            let x = (seconds / duration).clamp(0.0, 1.0) as f32 * SCREEN_W;
-            triangle(canvas, x.clamp(5.0, SCREEN_W - 5.0), OVERVIEW_TOP + 8.0, Color::WHITE, true);
-        }
-    }
-
-    fill(
-        canvas,
-        0.0,
-        DETAIL_TOP,
-        SCREEN_W,
-        DETAIL_HEIGHT,
-        Color::from_rgb(8, 11, 14),
-    );
-    let elapsed = if d.waveform_chunks.is_empty() && d.title.is_some() {
-        let elapsed = elapsed_seconds
-            .or_else(|| performer.initial_detail_ms.map(|ms| f64::from(ms) / 1000.0))
-            .unwrap_or(0.0);
-        draw_performer_detail(canvas, performer, performer_palette, elapsed, detail_seconds, track_duration, accent);
-        elapsed
-    } else {
-        draw_detail(canvas, d, detail_seconds);
-        elapsed_seconds.unwrap_or(0.0)
-    };
-    let detail_x = |seconds: f64| SCREEN_W / 2.0 + ((seconds - elapsed) / detail_seconds) as f32 * SCREEN_W;
-    if d.duration.is_some() {
-        let has_engaged_region = d.loop_regions.values().any(|&(_, _, status)| status == 2);
-        for &(start, end, status) in d.loop_regions.values() {
-            if let (Some(start), Some(end)) = (cue_seconds(d, start), cue_seconds(d, end)) {
-                // Region status can arrive independently of the auto-loop toggle.
-                let active = status == 2
-                    || (!has_engaged_region
-                        && d.loop_enabled == Some(true)
-                        && status == 1
-                        && (start..end).contains(&elapsed));
-                if !active {
-                    continue;
+        match views {
+            ControllerScreens::Dual(view) => view.draw(encdr, |canvas| render(canvas, 0, 2)),
+            ControllerScreens::Single(view) => view.draw(encdr, |canvas| render(canvas, 0, 1)),
+            ControllerScreens::Pair(left, right) => {
+                if encdr.screen_backlog(left.device_id()) <= backlog_limit {
+                    left.draw(encdr, |canvas| render(canvas, 0, 1))?;
                 }
-                let x = |seconds| detail_x(seconds).clamp(0.0, SCREEN_W);
-                let (left, right) = (x(start), x(end));
-                if right > left {
-                    fill(
-                        canvas,
-                        left,
-                        DETAIL_TOP,
-                        right - left,
-                        DETAIL_HEIGHT,
-                        Color::from_argb(72, 61, 225, 157),
-                    );
+                if encdr.screen_backlog(right.device_id()) <= backlog_limit {
+                    right.draw(encdr, |canvas| render(canvas, 1, 1))?;
                 }
+                Ok(())
             }
         }
     }
-    let mut playhead = paint(Color::from_rgb(255, 69, 69));
-    playhead.set_stroke_width(2.0);
-    canvas.draw_line((240.0, DETAIL_TOP), (240.0, DETAIL_BOTTOM), &playhead);
-    if d.duration.is_some() {
-        for (&id, &pos) in &d.cue_positions {
-            let seconds = cue_seconds(d, pos).unwrap_or(pos);
-            let cx = detail_x(seconds);
-            if (0.0..=SCREEN_W).contains(&cx) {
-                triangle(canvas, cx, DETAIL_TOP + 7.0, cue_color(d, id), true);
-                triangle(canvas, cx, DETAIL_BOTTOM - 7.0, cue_color(d, id), false);
-            }
-        }
-        if let Some(seconds) = d.temp_cue_position.and_then(|pos| cue_seconds(d, pos)) {
-            let x = detail_x(seconds);
-            if (0.0..=SCREEN_W).contains(&x) {
-                triangle(canvas, x, DETAIL_TOP + 7.0, Color::WHITE, true);
-            }
-        }
-    }
-}
-
-fn performer_color(palette: Option<&[[u8; 3]; 256]>, index: u8, fallback: Color) -> Color {
-    palette.map_or(fallback, |palette| {
-        let [r, g, b] = palette[usize::from(index)];
-        Color::from_rgb(r, g, b)
-    })
-}
-
-fn draw_performer_overview(
-    canvas: &Canvas,
-    deck: &performer::DeckDisplay,
-    palette: Option<&[[u8; 3]; 256]>,
-    duration: Option<f64>,
-    accent: Color,
-) {
-    if let Some(image) = &deck.overview_image {
-        draw_waveform_image(canvas, image, Rect::from_xywh(0.0, OVERVIEW_TOP, SCREEN_W, OVERVIEW_HEIGHT));
-        return;
-    }
-    let mut partial = [performer::Column::default(); 240];
-    let (columns, max_height) = if !deck.overview.is_empty() {
-        (deck.overview.as_slice(), 16.0)
-    } else if !deck.accumulated_overview.is_empty() {
-        (deck.accumulated_overview.as_slice(), 72.0)
-    } else if let Some(duration) = duration.filter(|duration| *duration > 0.0) {
-        for (&start_ms, tile) in &deck.detail {
-            for (i, &column) in tile.columns.iter().enumerate() {
-                let ms = f64::from(start_ms)
-                    + i as f64 * performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64;
-                let x = (ms / (duration * 1000.0) * partial.len() as f64) as usize;
-                if let Some(bin) = partial.get_mut(x) && column.height > bin.height {
-                    *bin = column;
-                }
-            }
-        }
-        (partial.as_slice(), 72.0)
-    } else {
-        return;
-    };
-    let width = SCREEN_W / columns.len() as f32;
-    for (x, column) in columns.iter().enumerate().filter(|(_, column)| column.height != 0) {
-        let h = f32::from(column.height) * OVERVIEW_HEIGHT / max_height;
-        let color = performer_color(palette, column.color, accent);
-        fill_waveform(canvas, x as f32 * width, OVERVIEW_TOP + (OVERVIEW_HEIGHT - h) / 2.0, width, h, color);
-    }
-}
-
-fn draw_performer_detail(
-    canvas: &Canvas,
-    deck: &performer::DeckDisplay,
-    palette: Option<&[[u8; 3]; 256]>,
-    elapsed: f64,
-    seconds: f64,
-    duration: Option<f64>,
-    accent: Color,
-) {
-    let first_ms = (elapsed - seconds / 2.0) * 1000.0;
-    let width = (performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64 / (seconds * 1000.0) * f64::from(SCREEN_W)) as f32;
-    let last_ms = first_ms + seconds * 1000.0;
-    canvas.save();
-    canvas.clip_rect(Rect::from_xywh(0.0, DETAIL_TOP, SCREEN_W, DETAIL_HEIGHT), None, None);
-    // While detail tiles arrive, use the same track's overview in uncovered
-    // portions of the window. Leave the area outside the track empty.
-    if let Some(track_ms) = duration.map(|seconds| seconds * 1000.0)
-        && !deck.overview.is_empty()
-    {
-        for x in 0..SCREEN_W as u32 {
-            let ms = first_ms + (f64::from(x) + 0.5) * (last_ms - first_ms) / f64::from(SCREEN_W);
-            if !(0.0..track_ms).contains(&ms)
-                || deck.detail.range(..=ms as u32).next_back().is_some_and(|(&start, _)| {
-                    ms < f64::from(start) + performer::DETAIL_TILE_MS
-                })
-            {
-                continue;
-            }
-            let index = (ms / track_ms * deck.overview.len() as f64) as usize;
-            if let Some(column) = deck.overview.get(index).filter(|column| column.height != 0) {
-                let h = f32::from(column.height) / 16.0 * (DETAIL_HEIGHT - 8.0);
-                let color = performer_color(palette, column.color, accent);
-                fill_waveform(canvas, x as f32, DETAIL_CENTER - h / 2.0, 1.0, h, color);
-            }
-        }
-    }
-    for (&start_ms, tile) in deck.detail.range(
-        (first_ms - performer::DETAIL_TILE_MS).max(0.0) as u32..=last_ms as u32,
-    ) {
-        if let Some(image) = &tile.image {
-            let x = ((f64::from(start_ms) - first_ms) / (seconds * 1000.0) * f64::from(SCREEN_W)) as f32;
-            draw_waveform_image(canvas, image, Rect::from_xywh(x, DETAIL_TOP + 4.0, width * performer::DETAIL_WIDTH as f32, DETAIL_HEIGHT - 8.0));
-            continue;
-        }
-        for (index, column) in tile.columns.iter().enumerate() {
-            if column.height == 0 {
-                continue;
-            }
-            let ms = f64::from(start_ms)
-                + index as f64 * performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64;
-            let x = ((ms - first_ms) / (seconds * 1000.0) * f64::from(SCREEN_W)) as f32;
-            if (0.0..SCREEN_W).contains(&x) {
-                let h = f32::from(column.height) / 72.0 * (DETAIL_HEIGHT - 8.0);
-                let color = performer_color(palette, column.color, accent);
-                fill_waveform(canvas, x, DETAIL_CENTER - h / 2.0, width, h, color);
-            }
-        }
-    }
-    canvas.restore();
-}
-
-fn draw_detail(canvas: &Canvas, d: &DeckUpdate, seconds: f64) {
-    const RATE: f64 = 315.0;
-    let elapsed = d
-        .position
-        .zip(d.duration)
-        .map(|(p, len)| p * len)
-        .unwrap_or(0.0);
-    let center = if elapsed.is_finite() {
-        (elapsed.max(0.0) * RATE).min(u32::MAX as f64)
-    } else {
-        0.0
-    };
-    let span = seconds * RATE;
-    let start = center - span / 2.0;
-    if !start.is_finite() || start + span >= u32::MAX as f64 {
-        return;
-    }
-    // Anchor each envelope bar to track sample coordinates so the waveform does
-    // not shift by fractional pixels as the 12 second viewport scrolls.
-    let bin_size = (span / f64::from(SCREEN_W)).ceil().max(1.0) as u64;
-    let mut offset = if start <= 0.0 {
-        0
-    } else {
-        (start as u64 / bin_size) * bin_size
-    };
-    let end = (start + span).ceil() as u64;
-    while offset < end {
-        let mut rgb = [0u64; 3];
-        let mut peak = 0u8;
-        let mut count = 0u64;
-        for sample in offset..offset.saturating_add(bin_size) {
-            if let Some((&chunk_offset, bytes)) = d.waveform_chunks.range(..=sample).next_back() {
-                let local = sample - chunk_offset;
-                if local < (bytes.len() / 4) as u64 {
-                    let at = local as usize * 4;
-                    for channel in 0..3 {
-                        rgb[channel] += u64::from(bytes[at + channel]);
-                    }
-                    peak = peak.max(bytes[at + 3]);
-                    count += 1;
-                }
-            }
-        }
-        if count > 0 {
-            let color = Color::from_rgb(
-                (rgb[0] / count) as u8,
-                (rgb[1] / count) as u8,
-                (rgb[2] / count) as u8,
-            );
-            let h = (f32::from(peak) / 255.0 * (DETAIL_HEIGHT - 8.0)).max(1.0);
-            let x = (offset as f64 - start) as f32 / span as f32 * SCREEN_W;
-            let width = bin_size as f32 / span as f32 * SCREEN_W;
-            if x < SCREEN_W && x + width > 0.0 {
-                fill_waveform(canvas, x, DETAIL_CENTER - h / 2.0, width, h, color);
-            }
-        }
-        offset += bin_size;
-    }
-    let Some(rate) = d.sample_rate.filter(|r| *r > 0.0) else {
-        return;
-    };
-    // Captured grids use absolute track samples only when the reported track
-    // start is zero. Interpolate beats between received anchors as the GUI does.
-    if d.track_start != Some(0.0) {
-        return;
-    }
-    let mut grid_lines = Vec::with_capacity(d.beat_grid.len().saturating_mul(4));
-    for anchor in &d.beat_grid {
-        grid_lines.push((anchor.sample, anchor.beat));
-    }
-    for pair in d.beat_grid.windows(2) {
-        let first = pair[0];
-        let next = pair[1];
-        let beat_span = next.beat - first.beat;
-        if !next.sample.is_finite() || next.sample <= first.sample || !(2..=16).contains(&beat_span)
-        {
-            continue;
-        }
-        for step in 1..beat_span {
-            let sample = first.sample
-                + (next.sample - first.sample) * f64::from(step) / f64::from(beat_span);
-            grid_lines.push((sample, first.beat + step));
-        }
-    }
-    for (anchor_sample, beat) in grid_lines {
-        let sample = anchor_sample / rate * RATE;
-        let x = ((sample - start) / span) as f32 * SCREEN_W;
-        if (0.0..=SCREEN_W).contains(&x) {
-            let bar = beat.rem_euclid(4) == 0;
-            let mut p = paint(if bar {
-                Color::from_rgb(255, 224, 77)
-            } else {
-                Color::from_argb(110, 69, 255, 255)
-            });
-            p.set_stroke_width(if bar { 1.5 } else { 0.75 });
-            canvas.draw_line((x, DETAIL_TOP + 1.0), (x, DETAIL_BOTTOM - 1.0), &p);
-        }
-    }
-}
-
-fn draw_load_warning(canvas: &Canvas) {
-    fill(canvas, 0.0, 0.0, SCREEN_W, SCREEN_H, Color::from_argb(210, 8, 11, 14));
-    fill(canvas, 57.0, 82.0, 366.0, 108.0, Color::from_rgb(28, 35, 42));
-    text(canvas, "Deck is playing", 76.0, 116.0, 23.0, Color::WHITE);
-    text(canvas, "Pause the deck before loading a track.", 76.0, 143.0, 16.0, Color::WHITE);
-    text(canvas, "Back to dismiss", 76.0, 171.0, 15.0, Color::from_rgb(255, 187, 96));
-}
-
-fn draw_browser_sort(canvas: &Canvas, sort: LibrarySort) {
-    fill(canvas, 74.0, 78.0, 332.0, 100.0, Color::from_rgb(22, 30, 36));
-    text(canvas, "SORT BY", 92.0, 102.0, 13.0, Color::from_rgb(155, 168, 177));
-    text(canvas, sort.label(), 92.0, 136.0, 25.0, Color::WHITE);
-    let direction = if sort.ascending { "Ascending" } else { "Descending" };
-    text(canvas, direction, 92.0, 162.0, 15.0, Color::from_rgb(155, 168, 177));
-}
-
-fn draw_browser(
-    canvas: &Canvas,
-    deck: usize,
-    library: &LibrarySnapshot,
-    highlighted_row: Option<u32>,
-    artwork: &HashMap<u32, Image>,
-    sort: LibrarySort,
-) {
-    let accent = deck_header_color(deck);
-    fill(
-        canvas,
-        0.0,
-        0.0,
-        SCREEN_W,
-        SCREEN_H,
-        Color::from_rgb(12, 16, 20),
-    );
-    fill(canvas, 0.0, 0.0, SCREEN_W, 3.0, accent);
-    text(
-        canvas,
-        &fit_width(&library.title.to_uppercase(), 378.0, 15.0),
-        2.0,
-        19.0,
-        15.0,
-        Color::WHITE,
-    );
-    let browser_width = font(13.0).measure_str("BROWSER", None).0;
-    text(canvas, "BROWSER", SCREEN_W - browser_width - 2.0, 19.0, 13.0, accent);
-    fill(canvas, 0.0, 23.0, SCREEN_W, 15.0, Color::from_rgb(20, 27, 32));
-    text(
-        canvas,
-        "TITLE",
-        2.0,
-        34.0,
-        12.0,
-        Color::from_rgb(126, 139, 149),
-    );
-    let show_track_columns = library.rows.iter().any(|row| row.kind == "Track");
-    if show_track_columns {
-        for (label, x) in [("ARTIST", 240.0), ("BPM", 390.0), ("KEY", 435.0)] {
-            text(canvas, label, x, 34.0, 12.0, Color::from_rgb(126, 139, 149));
-        }
-    }
-    let title_right = if show_track_columns { 234.0 } else { SCREEN_W - 2.0 };
-    let known_end = library.rows.last().map_or(0, |row| u64::from(row.id) + 1);
-    let total = library.row_count.unwrap_or(known_end).max(known_end);
-    let visible_count = usize::try_from(total).unwrap_or(usize::MAX);
-    let first = highlighted_row
-        .map(|id| (id as usize).saturating_sub(3))
-        .unwrap_or(0)
-        .min(visible_count.saturating_sub(7));
-    let end = (first + 7).min(visible_count);
-    for (row_index, position) in (first..end).enumerate() {
-        let row_id = u32::try_from(position).ok();
-        let row = row_id.and_then(|id| library.row(id));
-        let y = 40.0 + row_index as f32 * 29.0;
-        if row_id == highlighted_row && row_id.is_some() {
-            fill(canvas, 0.0, y, SCREEN_W, 29.0, Color::from_rgb(88, 61, 32));
-        } else if row_index % 2 == 0 {
-            fill(canvas, 0.0, y, SCREEN_W, 29.0, Color::from_rgb(18, 24, 28));
-        }
-        let Some(row) = row else { continue };
-        let title_x = if row.kind == "Track" {
-            let cover = Rect::from_xywh(0.0, y + 2.0, 25.0, 25.0);
-            if let Some(image) = artwork.get(&row.id) {
-                draw_cover(canvas, image, cover);
-            } else {
-                canvas.draw_rect(cover, &paint(Color::from_rgb(26, 33, 39)));
-            }
-            30.0
-        } else {
-            2.0
-        };
-        text(
-            canvas,
-            &fit_width(
-                if row.title.is_empty() {
-                    &row.kind
-                } else {
-                    &row.title
-                },
-                title_right - title_x,
-                16.0,
-            ),
-            title_x,
-            y + 20.0,
-            16.0,
-            Color::from_rgb(242, 245, 247),
-        );
-        if show_track_columns && row.kind == "Track" {
-            text(
-                canvas,
-                &fit_width(&row.artist, 143.0, 14.0),
-                240.0,
-                y + 20.0,
-                14.0,
-                Color::from_rgb(155, 168, 177),
-            );
-            text(
-                canvas,
-                &row.bpm.map(|v| format!("{v:.0}")).unwrap_or_default(),
-                390.0,
-                y + 20.0,
-                14.0,
-                Color::WHITE,
-            );
-            text(
-                canvas,
-                &row.key.as_deref().map(open_key).unwrap_or_default(),
-                435.0,
-                y + 20.0,
-                14.0,
-                Color::WHITE,
-            );
-        }
-    }
-    if library.rows.is_empty() {
-        text(
-            canvas,
-            "WAITING FOR LIBRARY TELEMETRY",
-            104.0,
-            145.0,
-            14.0,
-            Color::from_rgb(76, 89, 99),
-        );
-    }
-    fill(canvas, 0.0, 251.0, SCREEN_W, 1.0, Color::from_rgb(39, 50, 59));
-    let count = format!("{}–{} OF {}", first + 1, end, total);
-    let count_width = font(12.0).measure_str(&count, None).0;
-    text(
-        canvas,
-        &count,
-        (SCREEN_W - count_width) / 2.0,
-        269.0,
-        12.0,
-        Color::from_rgb(126, 139, 149),
-    );
-    let time = highlighted_row
-        .and_then(|id| library.row(id))
-        .and_then(|row| row.duration)
-        .map(format_time);
-    let preview = time.map_or_else(|| "PREVIEW".into(), |time| format!("PREVIEW  {time}"));
-    if show_track_columns {
-        let label = sort.label();
-        let width = font(12.0).measure_str(label, None).0;
-        let x = 2.0;
-        text(canvas, label, x, 269.0, 12.0, accent);
-        triangle(
-            canvas, x + width + 12.0, if sort.ascending { 260.0 } else { 267.0 },
-            accent, !sort.ascending,
-        );
-    }
-    let preview_width = font(12.0).measure_str(&preview, None).0;
-    text(canvas, &preview, SCREEN_W - preview_width - 2.0, 269.0, 12.0, accent);
-}
-
-fn cue_seconds(deck: &DeckUpdate, position: f64) -> Option<f64> {
-    if !position.is_finite() || position < 0.0 {
-        return None;
-    }
-    if let Some(rate) = deck.sample_rate.filter(|r| *r > 0.0) {
-        Some(position / rate)
-    } else if let (Some(length), Some(duration)) =
-        (deck.length_samples.filter(|n| *n > 0), deck.duration)
-    {
-        Some(position / length as f64 * duration)
-    } else {
-        None
-    }
-}
-
-fn format_time(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds < 0.0 {
-        return "--:--".into();
-    }
-    let seconds = seconds as u64;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 #[cfg(test)]
 mod browser_tests {
     use super::*;
+
+    fn open_test_folder(selected: u32, kind: &str) -> ScreenState {
+        let mut screen = ScreenState::default();
+        screen.browser_screens[1] = true;
+        screen.enter_library_item(1, kind);
+        screen.update_library(LibraryUpdate {
+            title: Some("Disco".into()),
+            row_count: Some(3),
+            selected: Some(selected),
+            rows: (0..3)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    title: format!("List {id}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen.library_settle_until = Some(Instant::now());
+        screen
+    }
+
+    #[test]
+    fn folder_focus_is_one_shot_and_does_not_consume_the_first_turn() {
+        let mut screen = open_test_folder(0, "Folder");
+        assert_eq!(screen.browser_highlight(), Some(0));
+        assert_eq!(screen.take_folder_focus(), Some(1));
+        assert_eq!(screen.take_folder_focus(), None);
+        assert!(screen.folder_confirmed(0));
+        for row in [1, 2] {
+            screen.advance_playlist_highlight(1);
+            screen.flush_playlist_scroll();
+            assert_eq!(screen.next_folder_scroll(), Some(1));
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+            assert!(screen.folder_confirmed(row));
+        }
+        assert_eq!(screen.next_folder_scroll(), None);
+    }
+
+    #[test]
+    fn playlist_container_focus_precedes_three_right_encoder_steps() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.browser_screens[1] = true;
+        screen.library.selected = Some(6);
+        screen.enter_library_item(1, "Playlist");
+        for update in [
+            LibraryUpdate {
+                title: Some("Nested".into()),
+                ..Default::default()
+            },
+            LibraryUpdate {
+                row_count: Some(8),
+                ..Default::default()
+            },
+            LibraryUpdate {
+                selected: Some(0),
+                ..Default::default()
+            },
+        ] {
+            screen.update_library(update);
+            assert_eq!(screen.take_folder_focus(), None);
+        }
+        screen.update_library(LibraryUpdate {
+            rows: (0..8)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    title: format!("Child {id}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(screen.take_folder_focus(), Some(1));
+        for row in 0..=3 {
+            // The initial Down only transfers focus. djay repeats row zero.
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+            assert_eq!(screen.take_folder_focus(), None);
+            assert!(screen.folder_confirmed(row));
+            if row < 3 {
+                assert_eq!(screen.advance_playlist_highlight(1), 1);
+                assert_eq!(
+                    screen.folder_scroll_at(screen.playlist_send_after.unwrap()),
+                    Some(1)
+                );
+                assert_eq!(screen.next_folder_scroll(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn no_extra_down_on_back_tracks_headers_or_existing_child_selection() {
+        assert_eq!(open_test_folder(1, "Folder").take_folder_focus(), None);
+        let mut tracks = open_test_folder(0, "Playlist");
+        for item in &mut tracks.library.rows {
+            item.kind = "Track".into();
+        }
+        assert_eq!(tracks.take_folder_focus(), None);
+        assert!(tracks.has_track_list());
+        let mut screen = open_test_folder(0, "Folder");
+        screen.library.rows[0].title = "Disco".into();
+        assert_eq!(screen.take_folder_focus(), None);
+        let mut screen = open_test_folder(0, "Folder");
+        screen.library.rows[0].kind = "Track".into();
+        assert_eq!(screen.take_folder_focus(), None);
+        let mut screen = open_test_folder(0, "Folder");
+        screen.await_library_navigation(false);
+        assert_eq!(screen.take_folder_focus(), None);
+    }
+
+    #[test]
+    fn stalled_folder_recovers_and_never_opens_an_unconfirmed_row() {
+        let mut screen = ScreenState::default();
+        screen.update_library(LibraryUpdate {
+            title: Some("Playlists".into()),
+            row_count: Some(10),
+            selected: Some(0),
+            rows: (0..10)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Folder".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        screen.advance_playlist_highlight(4);
+        assert_eq!(screen.folder_scroll_at(start), Some(4));
+        screen.update_library(LibraryUpdate {
+            selected: Some(1),
+            ..Default::default()
+        });
+        assert!(!screen.folder_confirmed(1));
+        assert_eq!(screen.folder_scroll_at(at(499)), None);
+        assert_eq!(screen.folder_scroll_at(at(5000)), None);
+        assert_eq!(screen.browser_highlight(), Some(4));
+        screen.update_library(LibraryUpdate {
+            selected: Some(4),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(4));
+    }
+
+    fn rotary_list() -> ScreenState {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(24),
+            selected: Some(1),
+            rows: (0..24)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen
+    }
+
+    #[test]
+    fn delayed_playlist_feedback_never_duplicates_the_25_step_turn() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(0),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        // Milliseconds after the first send from the S8 trace, including a 1.403 s gap.
+        let replies = [
+            7, 158, 309, 460, 1714, 1915, 2066, 2318, 3521, 4023, 4175, 4326, 4477, 5631, 5782,
+            5933, 6085, 7488, 7640, 7791, 7942, 8995, 9147, 9298, 9449,
+        ];
+        screen.advance_playlist_highlight(4);
+        let start = screen.playlist_send_after.unwrap();
+        let mut total = screen.folder_scroll_at(start).unwrap();
+        screen.advance_playlist_highlight(21);
+        let mut confirmed = 0;
+        for ms in 1..=12000 {
+            if replies.get(confirmed) == Some(&ms) {
+                confirmed += 1;
+                screen.update_library(LibraryUpdate {
+                    selected: Some(confirmed as u32),
+                    ..Default::default()
+                });
+            }
+            if let Some(steps) = screen.folder_scroll_at(start + Duration::from_millis(ms)) {
+                assert_eq!(total, confirmed as i32);
+                total += steps;
+            }
+            assert_eq!(screen.browser_highlight(), Some(25));
+            assert_eq!(screen.folder_confirmed(25), confirmed == 25);
+        }
+        assert_eq!(total, 25);
+    }
+
+    #[test]
+    fn reverse_during_silence_waits_for_the_original_move() {
+        let mut screen = rotary_list();
+        screen.advance_playlist_highlight(4);
+        let start = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(start), Some(4));
+        screen.advance_playlist_highlight(-2);
+        screen.flush_playlist_scroll();
+        assert_eq!(
+            screen.folder_scroll_at(start + Duration::from_secs(10)),
+            None
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(5),
+            ..Default::default()
+        });
+        // The first four rows use single-step edge protection.
+        for row in [4, 3] {
+            assert_eq!(screen.next_folder_scroll(), Some(-1));
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+        }
+        assert!(screen.folder_confirmed(3));
+        assert_eq!(screen.next_folder_scroll(), None);
+    }
+
+    #[test]
+    fn short_rotary_turns_coalesce_reversals_before_sending() {
+        let mut screen = rotary_list();
+        screen.advance_playlist_highlight(3);
+        screen.advance_playlist_highlight(-1);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(
+            screen.folder_scroll_at(ready - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(screen.folder_scroll_at(ready), Some(2));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_secs(8)),
+            None
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(3),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(3));
+    }
+
+    #[test]
+    fn default_playlist_scroll_stays_on_row_twenty_without_an_echo() {
+        let mut screen = ScreenState::default();
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(0),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        for _ in 0..20 {
+            screen.advance_playlist_highlight(1);
+        }
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(20));
+        assert_eq!(screen.pending_native_row(), Some(20));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(150)),
+            None
+        );
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_secs(4)),
+            None
+        );
+        assert!(screen.folder_confirmed(20));
+        screen.advance_playlist_highlight(-20);
+        screen.flush_playlist_scroll();
+        assert_eq!(screen.next_folder_scroll(), Some(-20));
+        assert_eq!(screen.pending_native_row(), Some(0));
+    }
+
+    #[test]
+    fn native_selection_handles_small_and_large_playlist_lists() {
+        for count in [2u32, 8, 11, 129, 300] {
+            let mut screen = ScreenState::default();
+            screen.update_library(LibraryUpdate {
+                row_count: Some(count.into()),
+                selected: Some(0),
+                rows: (0..count)
+                    .map(|id| crate::telemetry::LibraryRow {
+                        id,
+                        kind: "Playlist".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let last = count - 1;
+            for (steps, target) in [(last as i32, last), (-(last as i32), 0)] {
+                screen.advance_playlist_highlight(steps);
+                screen.flush_playlist_scroll();
+                assert_eq!(screen.next_folder_scroll(), Some(steps));
+                assert_eq!(screen.pending_native_row(), Some(target));
+                screen.update_library(LibraryUpdate {
+                    selected: Some(target),
+                    ..Default::default()
+                });
+                assert!(screen.folder_confirmed(target));
+            }
+        }
+    }
+
+    #[test]
+    fn default_uses_relative_steps_for_incomplete_playlist_cache() {
+        let mut screen = ScreenState::default();
+        screen.library = rotary_list().library;
+        screen.library.rows.pop();
+        screen.advance_playlist_highlight(12);
+        screen.flush_playlist_scroll();
+        assert_eq!(screen.next_folder_scroll(), Some(8));
+        assert_eq!(screen.pending_native_row(), None);
+        assert!(!screen.use_rotary_for_pending_step());
+    }
+
+    #[test]
+    fn native_request_keeps_unacknowledged_row_and_accepts_desktop_changes() {
+        let mut screen = ScreenState::default();
+        screen.library = rotary_list().library;
+        screen.advance_playlist_highlight(12);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(12));
+        assert_eq!(screen.pending_native_row(), Some(13));
+        screen.update_library(LibraryUpdate {
+            selected: Some(13),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(13));
+        screen.advance_playlist_highlight(-8);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(-8));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_secs(3)),
+            None
+        );
+        assert!(screen.folder_confirmed(5));
+        assert_eq!(screen.next_folder_scroll(), None);
+        screen.advance_playlist_highlight(1);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(1));
+        assert_eq!(screen.pending_native_row(), Some(6));
+        screen.update_library(LibraryUpdate {
+            selected: Some(5),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(5));
+    }
+
+    #[test]
+    fn native_scroll_preserves_new_turn_during_echo_window() {
+        let mut screen = ScreenState::default();
+        screen.library = rotary_list().library;
+        screen.advance_playlist_highlight(22);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(ready), Some(22));
+        assert_eq!(screen.pending_native_row(), Some(23));
+        screen.advance_playlist_highlight(-3);
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(151)),
+            None
+        );
+        assert_eq!(screen.browser_highlight(), Some(20));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(170)),
+            Some(-3)
+        );
+    }
+
+    #[test]
+    fn direct_browse_moves_on_each_confirmation_without_waiting_or_repeating() {
+        let mut screen = rotary_list();
+        screen.rotary_browse = false;
+        screen.direct_browse = true;
+        let now = Instant::now();
+        for (delta, direction, rows) in [
+            (100, 1, (2..=23).collect::<Vec<_>>()),
+            (-100, -1, (0..23).rev().collect()),
+        ] {
+            screen.advance_playlist_highlight(delta);
+            for row in rows {
+                assert_eq!(screen.folder_scroll_at(now), Some(direction));
+                assert!(!screen.use_rotary_for_pending_step());
+                assert_eq!(screen.folder_scroll_at(now + Duration::from_secs(10)), None);
+                screen.update_library(LibraryUpdate {
+                    selected: Some(row),
+                    ..Default::default()
+                });
+            }
+            assert_eq!(screen.folder_scroll_at(now), None);
+        }
+    }
+
+    #[test]
+    fn turn_of_22_rows_finishes_with_four_step_djay_limit() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(0),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen.advance_playlist_highlight(22);
+        let mut now = screen.playlist_send_after.unwrap() - Duration::from_millis(30);
+        let mut sent = Vec::new();
+        for row in 0..=22 {
+            if row > 0 {
+                now += Duration::from_millis(151);
+                screen.update_library(LibraryUpdate {
+                    selected: Some(row),
+                    ..Default::default()
+                });
+            }
+            if let Some(steps) = screen.folder_scroll_at(now) {
+                assert_eq!(sent.iter().sum::<i32>(), row as i32);
+                sent.push(steps);
+            }
+            assert_eq!(screen.folder_scroll_at(now), None);
+            assert_eq!(screen.browser_highlight(), Some(22));
+        }
+        assert_eq!(sent, [4, 4, 4, 4, 4, 2]);
+        assert!(screen.folder_confirmed(22));
+        assert_eq!(screen.folder_scroll_at(now + Duration::from_secs(14)), None);
+    }
+
+    #[test]
+    fn rapid_turns_cannot_repeat_an_unconfirmed_edge_step() {
+        for (start, dir, end) in [(18, 1, 23), (5, -1, 0)] {
+            let mut screen = rotary_list();
+            screen.library.selected = Some(start);
+            screen.advance_playlist_highlight(dir * 100);
+            screen.flush_playlist_scroll();
+            let mut now = Instant::now();
+            for offset in 1..=5 {
+                assert_eq!(screen.folder_scroll_at(now), Some(dir));
+                assert_eq!(screen.use_rotary_for_pending_step(), offset == 1);
+                if offset > 1 {
+                    now += Duration::from_secs(8);
+                    screen.flush_playlist_scroll();
+                    assert_eq!(screen.folder_scroll_at(now), None);
+                }
+                screen.update_library(LibraryUpdate {
+                    selected: Some(start.checked_add_signed(dir * offset).unwrap()),
+                    ..Default::default()
+                });
+            }
+            assert!(screen.folder_confirmed(end));
+            assert_eq!(screen.advance_playlist_highlight(dir * 50), 0);
+            assert_eq!(screen.folder_scroll_at(now), None);
+            assert_eq!(screen.advance_playlist_highlight(-dir), 1);
+            screen.flush_playlist_scroll();
+            assert_eq!(screen.folder_scroll_at(now), Some(-dir));
+        }
+    }
+
+    #[test]
+    fn header_arriving_after_turn_cannot_be_entered_by_a_batch() {
+        let mut screen = rotary_list();
+        screen.library.selected = Some(19);
+        screen.library.title = "Parent".into();
+        screen.advance_playlist_highlight(50);
+        screen.library.rows[23].title = "Parent".into();
+        screen.flush_playlist_scroll();
+        for row in 20..=22 {
+            assert_eq!(screen.next_folder_scroll(), Some(1));
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+        }
+        assert_eq!(screen.next_folder_scroll(), None);
+        assert_eq!(screen.browser_highlight(), Some(22));
+    }
+
+    #[test]
+    fn fast_turn_from_29_to_49_follows_djay_at_151ms_intervals() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            rotary_browse: true,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(50),
+            selected: Some(29),
+            rows: (0..50)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen.advance_playlist_highlight(5);
+        let mut now = screen.playlist_send_after.unwrap();
+        assert_eq!(screen.folder_scroll_at(now), Some(4));
+        screen.advance_playlist_highlight(15);
+        for row in 30..=49 {
+            now += Duration::from_millis(151);
+            assert_eq!(screen.folder_scroll_at(now), None);
+            screen.update_library(LibraryUpdate {
+                selected: Some(row),
+                ..Default::default()
+            });
+            assert_eq!(screen.browser_highlight(), Some(49));
+            let expected = if (45..49).contains(&row) {
+                Some(1)
+            } else if (row - 29) % 4 == 0 && row < 45 {
+                Some(4)
+            } else {
+                None
+            };
+            assert_eq!(screen.folder_scroll_at(now), expected);
+            assert_eq!(screen.folder_confirmed(49), row == 49);
+        }
+    }
+
+    #[test]
+    fn playlist_turns_coalesce_and_keep_the_target_during_slow_feedback() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(20),
+            selected: Some(2),
+            rows: (0..20)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(screen.advance_playlist_highlight(12), 12);
+        assert_eq!(screen.browser_highlight(), Some(14));
+        screen.advance_playlist_highlight(-2);
+        let ready = screen.playlist_send_after.unwrap();
+        assert_eq!(
+            screen.folder_scroll_at(ready - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(screen.folder_scroll_at(ready), Some(8));
+        screen.update_library(LibraryUpdate {
+            selected: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(screen.browser_highlight(), Some(12));
+        assert!(!screen.folder_confirmed(4));
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(1500)),
+            None
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(10),
+            ..Default::default()
+        });
+        assert_eq!(
+            screen.folder_scroll_at(ready + Duration::from_millis(1600)),
+            Some(2)
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(12),
+            ..Default::default()
+        });
+        assert!(screen.folder_confirmed(12));
+        screen.advance_playlist_highlight(-3);
+        screen.advance_playlist_highlight(3);
+        assert_eq!(
+            screen.folder_scroll_at(screen.playlist_send_after.unwrap()),
+            None
+        );
+        assert!(screen.folder_confirmed(12));
+    }
 
     #[test]
     fn folder_scroll_fetches_an_uncached_row_before_moving() {
@@ -1244,7 +1346,10 @@ mod browser_tests {
         assert_eq!(screen.next_uncached_folder_row(), Some(60));
 
         screen.update_library(LibraryUpdate {
-            rows: vec![crate::telemetry::LibraryRow { id: 60, ..Default::default() }],
+            rows: vec![crate::telemetry::LibraryRow {
+                id: 60,
+                ..Default::default()
+            }],
             ..Default::default()
         });
         assert_eq!(screen.next_folder_scroll(), Some(1));
@@ -1257,36 +1362,59 @@ mod browser_tests {
         screen.update_library(LibraryUpdate {
             row_count: Some(12),
             selected: Some(2),
-            rows: (0..12).map(|id| crate::telemetry::LibraryRow { id, ..Default::default() }).collect(),
+            rows: (0..12)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         });
         assert_eq!(screen.advance_playlist_highlight(12), 9);
         assert_eq!(screen.next_folder_scroll(), Some(6));
-        screen.update_library(LibraryUpdate { selected: Some(5), ..Default::default() });
+        screen.update_library(LibraryUpdate {
+            selected: Some(5),
+            ..Default::default()
+        });
         assert_eq!(screen.next_folder_scroll(), None);
-        screen.update_library(LibraryUpdate { selected: Some(8), ..Default::default() });
+        screen.update_library(LibraryUpdate {
+            selected: Some(8),
+            ..Default::default()
+        });
         assert_eq!(screen.next_folder_scroll(), Some(1));
     }
 
     #[test]
-    fn folder_scroll_waits_for_confirmation_and_discards_unexpected_moves() {
-        let mut screen = ScreenState::default();
+    fn relative_folder_scroll_waits_for_confirmation_and_discards_unexpected_moves() {
+        let mut screen = ScreenState {
+            system_one_browse: false,
+            ..Default::default()
+        };
         screen.update_library(LibraryUpdate {
             row_count: Some(6),
             selected: Some(1),
-            rows: (0..6).map(|id| crate::telemetry::LibraryRow {
-                id,
-                kind: "Playlist".into(),
-                ..Default::default()
-            }).collect(),
+            rows: (0..6)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         });
         assert_eq!(screen.advance_playlist_highlight(4), 4);
+        screen.flush_playlist_scroll();
         assert_eq!(screen.next_folder_scroll(), Some(1));
         assert_eq!(screen.next_folder_scroll(), None);
-        screen.update_library(LibraryUpdate { selected: Some(2), ..Default::default() });
+        screen.update_library(LibraryUpdate {
+            selected: Some(2),
+            ..Default::default()
+        });
         assert_eq!(screen.next_folder_scroll(), Some(1));
-        screen.update_library(LibraryUpdate { selected: Some(0), ..Default::default() });
+        screen.update_library(LibraryUpdate {
+            selected: Some(0),
+            ..Default::default()
+        });
         assert_eq!(screen.next_folder_scroll(), None);
         assert_eq!(screen.browser_highlight(), Some(0));
     }
@@ -1379,4 +1507,26 @@ mod browser_tests {
         screen.library_settle_until = Some(Instant::now());
         assert_eq!(screen.advance_playlist_highlight(1), 1);
     }
+}
+
+#[test]
+fn deck_artwork_is_reused_and_cleared_independently() {
+    let mut ui = ScreenState::default();
+    let bytes = Arc::new(vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]);
+    let update = || DeckUpdate {
+        artwork: Some(bytes.clone()),
+        ..Default::default()
+    };
+    ui.update_deck(0, update());
+    let id = ui.cover(0).unwrap().unique_id();
+    ui.update_deck(0, update());
+    assert_eq!(ui.cover(0).unwrap().unique_id(), id);
+    ui.deck_covers[1] = ui.cover(0).cloned();
+    ui.update_deck(0, DeckUpdate::default());
+    assert!(ui.cover(0).is_none());
+    assert_eq!(ui.cover(1).unwrap().unique_id(), id);
 }

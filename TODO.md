@@ -1,6 +1,6 @@
 # S8 Bridge TODO
 
-This list tracks remaining work for Codex on the Traktor Kontrol S8 and djay Pro bridge. The bridge uses Encdr 0.9.18 and `SkiaDualScreenView`. The SysEx VU architecture is deferred.
+This list tracks remaining work for Codex on the Traktor Kontrol S8 and djay Pro bridge. The bridge uses Encdr 0.9.19 and `SkiaDualScreenView`. The SysEx VU architecture is deferred.
 
 ## Verified on the S8
 
