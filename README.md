@@ -108,6 +108,19 @@ The app initializes its MIDI ports before waiting for a connected controller. It
 The S8 shows library information from djay Pro over the SYSTEM ONE protocol.
 The highlight moves immediately as you turn the Browse knob.
 
+- Hold **Shift** and turn **Browse** when sorting tracks by Title, Artist,
+  Genre or Comment. Each click jumps to the first track of the next or
+  previous initial in the displayed order. Numbers, symbols and blanks share
+  a group. Genre and Comment use the local djay library when the title and
+  artist identify an unambiguous value.
+- When sorted by BPM, **Shift + Browse** jumps between whole BPM groups,
+  skipping gaps. For example, 120.0 through 120.99 belong to the 120 group.
+- When sorted by Key, **Shift + Browse** jumps by the full key, so 5d and
+  5m are separate groups.
+
+The destination letter, BPM or key appears briefly in the centre of the active
+screen. Other sorts keep normal scrolling.
+
 - Once the bridge has received every row in a list containing only playlists,
   it can tell djay to jump straight to the highlighted playlist, skipping the
   playlists in between.

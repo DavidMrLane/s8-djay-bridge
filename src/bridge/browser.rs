@@ -30,6 +30,27 @@ impl Bridge {
             }
         }
 
+        match self.ui.next_jump_move() {
+            Some(skia_screen::JumpMove::Fetch(first)) => {
+                if self.last_library_viewport.is_none_or(|(row, at)| {
+                    row != first || at.elapsed() >= Duration::from_millis(400)
+                }) {
+                    self.last_library_viewport = Some((first, std::time::Instant::now()));
+                    let _ = self.tx.send(telemetry::library_viewport(first));
+                }
+                return;
+            }
+            Some(skia_screen::JumpMove::Select(row)) => {
+                tracing::debug!(target:"s8_browse", row, field=self.ui.browser_sort.label(), "Shift browse group jump");
+                if self.tx.send(telemetry::library_current_row(row)).is_ok() {
+                    // SYSTEM ONE does not always echo the selected row.
+                    self.ui.library.selected = Some(row);
+                    self.last_library_viewport = None;
+                }
+            }
+            None => {}
+        }
+
         if let Some(side) = self.ui.take_folder_focus() {
             let status = 0xb0 | side as u8;
             let _ = self.tx.send(vec![status, 76, 127]);

@@ -435,6 +435,10 @@ impl Bridge {
                         return;
                     }
                     if pressed {
+                        if self.ui.jump_turn.take().is_some() {
+                            self.sides[deck].browse_press_cc = None;
+                            return;
+                        }
                         self.ui.flush_playlist_scroll();
                         if !self.ui.has_track_list() && self.ui.browser_highlight().is_none() {
                             self.sides[deck].browse_press_cc = None;
@@ -622,6 +626,10 @@ impl Bridge {
                     None => {
                         self.ui.browser_screens[index] = true;
                         self.pending_folder_entry = None;
+                        if self.sides[index].shift && self.ui.queue_jump_turn(index, delta) {
+                            return;
+                        }
+                        self.ui.jump_turn = None;
                         let steps = self.ui.advance_playlist_highlight(delta);
                         tracing::debug!(
                             target: "s8_browse", side, delta, steps,
