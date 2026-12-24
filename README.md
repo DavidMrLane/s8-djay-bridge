@@ -28,16 +28,26 @@ to djay, or copy it into `~/Music/djay/MIDI Mappings/`. Then select
 your existing mappings untouched.
 
 The [included profile](profiles/Kontrol%20S8%20Bridge.djayMidiMapping) has
-396 control entries and 28 explicit output entries, including assignments
+412 control entries and 28 explicit output entries, including assignments
 repeated across decks.
 
 ## Build and run
 
-Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and Encdr Skia 0.9.18 from crates.io. Skia draws both 480×272 displays on one canvas.
+Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and Encdr Skia 0.9.19 from crates.io. Skia draws both 480×272 displays on one canvas.
 
 ```sh
 cargo run --release --bin s8-djay-bridge
 ```
+
+### Optional S8 controller test
+
+To reproduce the controller test, build the debug binary with
+`cargo build --locked --bin s8-djay-bridge`, select the separate
+`profiles/S8-Slider-Test.djayMidiMapping` in djay and run
+`./Test-System-One.command`. This enables the CC71 rotary fallback and
+saves a diagnostic log under `target/`. The test mapping omits the standard
+mapping’s 16 stem solo assignments. Use the standard mapping and normal
+launch command above for everyday use. Both modes support direct playlist selection.
 
 ### Optional GPU rendering on macOS
 
@@ -93,14 +103,23 @@ remain blank until you play or seek through them.
 
 The app initializes its MIDI ports before waiting for a connected controller. Its bundled S8 descriptor adds explicit report-ID routing and the four report-1 browse/loop encoders, based on the published S8 protocol documentation. Hardware facts from the Mixxx mapping and S8 protocol repositories are credited below; their GPL source code is not copied. The MIDI CC assignments remain a project profile that must be selected and matched in djay Pro.
 
-### Browser limitations
+### Library browsing
 
-The S8 browser mirrors the library data djay sends over SYSTEM ONE MIDI SysEx.
-djay sends the row count, selection, and row contents in separate updates. The
-bridge requests more rows as you scroll, so large folders and playlists can show
-blank rows while those requests are being answered. Selection and folder changes
-can also appear on the desktop before the S8 gets the updates it needs to show
-the new list. The S8 browser's responsiveness depends on that feed.
+The S8 shows library information from djay Pro over the SYSTEM ONE protocol.
+The highlight moves immediately as you turn the Browse knob.
+
+- Once the bridge has received every row in a list containing only playlists,
+  it can tell djay to jump straight to the highlighted playlist, skipping the
+  playlists in between.
+- Other lists use relative scrolling, so the desktop selection may take a
+  moment to catch up.
+- An expanded folder can open automatically when you reach it. Press Back
+  to collapse it.
+
+**Known limitations**
+
+In large folders and playlists, some rows may briefly appear blank while
+the S8 waits for djay to send their contents.
 
 ## Features
 

@@ -358,9 +358,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "encdr"
-version = "0.9.18"
+version = "0.9.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3158e0dfc37492afbf234c5f7448ec09515ca726ba9989886ce08f872bbecb86"
+checksum = "8054cd2cce897da0d0bf8d2c07852c6e294ba452dc4d74fc080398d5f4630c48"
 dependencies = [
  "async-channel",
  "async-io",
@@ -382,9 +382,9 @@ dependencies = [
 
 [[package]]
 name = "encdr-skia"
-version = "0.9.18"
+version = "0.9.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08deb44c2263486a534ebb20f559198889b4476d1b85555ddb733b8c3418af79"
+checksum = "28ac10349d6611851b6450a1f4d10cdab821491e10982457bc629dfbc0cdbd36"
 dependencies = [
  "ash",
  "encdr",
