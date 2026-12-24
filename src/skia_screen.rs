@@ -12,6 +12,8 @@ use std::{
 };
 
 mod browser;
+mod jumps;
+pub use jumps::JumpMove;
 mod deck;
 mod drawing;
 mod waveform;
@@ -64,6 +66,8 @@ pub struct ScreenState {
     pub library: LibrarySnapshot,
     browser_artwork: HashMap<u32, Image>,
     row_covers: HashMap<u32, Image>,
+    jump_popup: Option<jumps::Popup>,
+    pub jump_turn: Option<jumps::JumpTurn>,
     playlist_highlight: Option<u32>,
     playlist_send_after: Option<Instant>,
     pub rotary_browse: bool,
@@ -103,6 +107,8 @@ impl Default for ScreenState {
             library: LibrarySnapshot::default(),
             browser_artwork: HashMap::new(),
             row_covers: HashMap::new(),
+            jump_popup: None,
+            jump_turn: None,
             playlist_highlight: None,
             playlist_send_after: None,
             rotary_browse: false,
@@ -146,6 +152,8 @@ impl ScreenState {
     }
 
     pub fn refresh_sorted_library(&mut self) {
+        self.jump_popup = None;
+        self.jump_turn = None;
         self.playlist_highlight = None;
         self.folder_step_in_flight = None;
         self.library.rows.clear();
@@ -239,6 +247,14 @@ impl ScreenState {
                     .row_count
                     .is_some_and(|old_count| old_count != count)
             });
+        if list_changed
+            || update
+                .selected
+                .is_some_and(|row| Some(row) != self.library.selected)
+        {
+            self.jump_popup = None;
+            self.jump_turn = None;
+        }
         if list_changed {
             self.folder_step_in_flight = None;
             self.playlist_highlight = None;
@@ -301,6 +317,8 @@ impl ScreenState {
     }
 
     pub fn await_library_navigation(&mut self, opening_playlist: bool) {
+        self.jump_popup = None;
+        self.jump_turn = None;
         self.entered_folder_side = None;
         self.playlist_send_after = None;
         self.browser_sort_menu = [false; 2];
@@ -327,6 +345,7 @@ impl ScreenState {
     }
 
     pub fn advance_playlist_highlight(&mut self, steps: i32) -> u32 {
+        self.jump_popup = None;
         if self.library_navigation_pending() {
             return 0;
         }
@@ -609,7 +628,10 @@ impl ScreenState {
                             &self.row_covers,
                             self.browser_sort,
                         );
-                        if self.browser_sort_menu[i] {
+                        if let Some(label) = self.jump_popup_label(i, Instant::now()) {
+                            let unit = (self.browser_sort.kind == 1).then_some("BPM");
+                            draw_value_overlay(canvas, label, unit);
+                        } else if self.browser_sort_menu[i] {
                             draw_browser_sort(canvas, self.browser_sort);
                         }
                     }
