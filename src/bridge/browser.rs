@@ -8,6 +8,26 @@ impl Bridge {
 
     pub(super) fn tick_browser(&mut self) {
         for side in 0..2 {
+            let touch = &mut self.sides[side];
+            if touch.browse_touch_opened
+                && touch
+                    .browse_touch_released
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(3))
+            {
+                self.ui.browser_screens[side] = false;
+                touch.browse_touch_opened = false;
+                touch.browse_touch_released = None;
+            }
+            if !self.ui.browser_screens[side] {
+                touch.browse_touch_opened = false;
+            }
+        }
+        if let Some(action) = self.ui.library_wait_action() {
+            tracing::debug!(target: "s8_browse", ?action, "djay is slow to show the opened list");
+            let _ = self.tx.send(telemetry::library_viewport(0));
+            self.last_library_viewport = None;
+        }
+        for side in 0..2 {
             self.ui.browser_sort_menu[side] = self.ui.browser_screens[side]
                 && (self.ui.has_track_list() || self.ui.browser_sort_menu[side])
                 && (self.sides[side].sort_knob_touched

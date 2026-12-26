@@ -1,9 +1,11 @@
+use crate::beatgrid::Grid;
+use crate::looper_pack::{LooperPack, PackEntry};
 use crate::telemetry::{DeckUpdate, LibrarySnapshot, LibrarySort, LibraryUpdate};
 use crate::track_comments::TrackComments;
 use crate::{controller::Controller, performer};
 use encdr_skia::{
-    Canvas, Color, Data, Font, FontMgr, FontStyle, Image, Paint, PaintStyle, PathBuilder, Rect,
-    RuntimeEffect, SkiaDualScreenView, SkiaGpuContext, SkiaScreenView, Typeface,
+    Canvas, Color, Data, Font, FontMgr, FontStyle, Image, Paint, PaintStyle, PathBuilder, RRect,
+    Rect, RuntimeEffect, SkiaDualScreenView, SkiaGpuContext, SkiaScreenView, Typeface,
 };
 use std::time::{Duration, Instant};
 use std::{
@@ -16,10 +18,12 @@ mod jumps;
 pub use jumps::JumpMove;
 mod deck;
 mod drawing;
+mod looper;
 mod waveform;
 use browser::*;
 use deck::*;
 use drawing::*;
+use looper::*;
 use waveform::*;
 
 const SCREEN_W: f32 = 480.0;
@@ -31,11 +35,20 @@ const DETAIL_TOP: f32 = SCREEN_H / 2.0;
 const DETAIL_BOTTOM: f32 = SCREEN_H;
 const DETAIL_HEIGHT: f32 = DETAIL_BOTTOM - DETAIL_TOP;
 const DETAIL_CENTER: f32 = (DETAIL_TOP + DETAIL_BOTTOM) / 2.0;
+/// Playhead position across the detail waveform (0.5 = centre). 0.3 = 20% left of centre.
+const PLAYHEAD_FRACTION: f64 = 0.3;
+const PLAYHEAD_X: f32 = SCREEN_W * PLAYHEAD_FRACTION as f32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DeckAdjustment {
     Bpm,
     Key,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LibraryWait {
+    /// Ask djay to send the current list again.
+    AskAgain,
 }
 
 // A CC71 request for 22 rows produced only four selection updates in djay.
@@ -79,7 +92,25 @@ pub struct ScreenState {
     opening_playlist: bool,
     entered_folder_side: Option<usize>,
     library_settle_until: Option<Instant>,
+    /// When the bridge started waiting for djay to show a newly opened list.
+    library_wait_started: Option<Instant>,
+    library_wait_nudged_at: Option<Instant>,
     pub track_comments: TrackComments,
+    /// Looper page (0-based) per side while that side's pads are in Looper mode.
+    pub looper_screens: [Option<u8>; 2],
+    /// djay Looper track volumes (0–1), once known from the faders or djay's feedback.
+    pub looper_volumes: [Option<f32>; 8],
+    /// Playing loops per Looper track, one bit per sample (bit 0 = loop 1).
+    pub looper_playing: [u8; 8],
+    /// djay's active Looper pack, once read from djay's files.
+    pub looper_pack: Option<Arc<LooperPack>>,
+    /// Physical Looper fader positions not yet caught up with the volume (soft takeover).
+    pub looper_ghosts: [Option<f32>; 8],
+    /// Looper packs on this Mac, and the highlighted one per side while the pack picker is open.
+    pub looper_pack_list: Vec<PackEntry>,
+    pub looper_pack_picker: [Option<usize>; 2],
+    /// Decks C/D beat grids from djay's analysis files.
+    pub performer_grids: [Option<Arc<Grid>>; 4],
 }
 
 pub enum ControllerScreens {
@@ -120,7 +151,17 @@ impl Default for ScreenState {
             opening_playlist: false,
             entered_folder_side: None,
             library_settle_until: None,
+            library_wait_started: None,
+            library_wait_nudged_at: None,
             track_comments: TrackComments::default(),
+            looper_screens: [None; 2],
+            looper_volumes: [None; 8],
+            looper_playing: [0; 8],
+            looper_pack: None,
+            looper_ghosts: [None; 8],
+            looper_pack_list: Vec::new(),
+            looper_pack_picker: [None; 2],
+            performer_grids: std::array::from_fn(|_| None),
         }
     }
 }
@@ -191,7 +232,12 @@ impl ScreenState {
             .as_ref()
             .is_some_and(|title| *title != self.library.title);
         if let Some(old_count) = self.leaving_library_count {
-            if !title_changed
+            // Once the bridge has asked djay to send the list again, accept what it sends
+            // even with the same title and count (e.g. a folder with as many items as the
+            // list before it), instead of waiting for a change that never comes.
+            let asked_again = self.library_wait_nudged_at.is_some() && update.row_count.is_some();
+            if !asked_again
+                && !title_changed
                 && !update
                     .row_count
                     .is_some_and(|count| Some(count) != old_count)
@@ -199,6 +245,7 @@ impl ScreenState {
                 return;
             }
             self.leaving_library_count = None;
+            self.library_wait_started = None;
             self.library_count_before_title = !title_changed && update.row_count.is_some();
             if !self.opening_playlist {
                 self.library_settle_until = Some(Instant::now() + Duration::from_millis(150));
@@ -326,6 +373,8 @@ impl ScreenState {
         self.folder_step_in_flight = None;
         if self.leaving_library_count.is_none() {
             self.leaving_library_count = Some(self.library.row_count);
+            self.library_wait_started = Some(Instant::now());
+            self.library_wait_nudged_at = None;
         }
         self.library_settle_until = None;
         self.library_count_before_title = false;
@@ -553,6 +602,22 @@ impl ScreenState {
         (self.library.row(next).is_none()).then_some(next)
     }
 
+    /// What to do while "Opening list…" has waited too long for djay.
+    pub fn library_wait_action(&mut self) -> Option<LibraryWait> {
+        let started = self.library_wait_started?;
+        // Ask djay to send the opened list again every 2 seconds while it is slow.
+        // The bridge keeps waiting (Back still works) instead of showing an empty list.
+        if self
+            .library_wait_nudged_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+            && started.elapsed() >= Duration::from_millis(1200)
+        {
+            self.library_wait_nudged_at = Some(Instant::now());
+            return Some(LibraryWait::AskAgain);
+        }
+        None
+    }
+
     fn library_navigation_pending(&self) -> bool {
         self.leaving_library_count.is_some()
             || self
@@ -593,104 +658,131 @@ impl ScreenState {
         }
     }
 
+    /// Draws screens `first..first + count` side by side on one canvas.
+    pub fn render(&self, canvas: &Canvas, first: usize, count: usize) {
+        let highlighted_row = self.browser_highlight();
+        canvas.clear(Color::from_rgb(8, 11, 14));
+        for position in 0..count {
+            let i = first + position;
+            let x = position as f32 * SCREEN_W;
+            canvas.save();
+            canvas.translate((x, 0.0));
+            canvas.clip_rect(Rect::from_wh(SCREEN_W, SCREEN_H), None, None);
+            if self.browser_screens[i] {
+                if self.library_navigation_pending() {
+                    fill(
+                        canvas,
+                        0.0,
+                        0.0,
+                        SCREEN_W,
+                        SCREEN_H,
+                        Color::from_rgb(12, 16, 20),
+                    );
+                    draw_value_overlay(canvas, "Opening list…", None);
+                } else {
+                    draw_browser(
+                        canvas,
+                        self.active_decks[i],
+                        &self.library,
+                        highlighted_row,
+                        &self.row_covers,
+                        self.browser_sort,
+                    );
+                    if let Some(label) = self.jump_popup_label(i, Instant::now()) {
+                        let unit = (self.browser_sort.kind == 1).then_some("BPM");
+                        draw_value_overlay(canvas, label, unit);
+                    } else if self.browser_sort_menu[i] {
+                        draw_browser_sort(canvas, self.browser_sort);
+                    }
+                }
+                if self.load_warnings[i] {
+                    draw_load_warning(canvas);
+                }
+            } else if let Some(page) = self.looper_screens[i] {
+                draw_looper(
+                    canvas,
+                    i,
+                    page,
+                    &self.looper_volumes,
+                    &self.looper_ghosts,
+                    &self.looper_playing,
+                    self.looper_pack.as_deref(),
+                );
+                if let Some(selected) = self.looper_pack_picker[i] {
+                    draw_pack_picker(
+                        canvas,
+                        &self.looper_pack_list,
+                        selected,
+                        self.looper_pack.as_deref(),
+                    );
+                }
+            } else {
+                let index = self.active_decks[i];
+                let deck = &self.decks[index];
+                let comment = self
+                    .track_comments
+                    .get(deck.title.as_deref(), deck.artist.as_deref());
+                draw_deck(
+                    canvas,
+                    index,
+                    deck,
+                    self.cover(index),
+                    &self.performer_decks[index],
+                    self.performer_palette.as_deref(),
+                    DETAIL_WINDOWS[self.detail_zoom[i]],
+                    comment,
+                    self.performer_grids[index]
+                        .as_ref()
+                        .filter(|grid| deck.title.as_deref() == Some(grid.title.as_str()))
+                        .map(|grid| grid.as_ref()),
+                );
+                if let Some(mode) = self.deck_adjustment[i] {
+                    let (label, offset) = match mode {
+                        DeckAdjustment::Bpm => {
+                            let performer = &self.performer_decks[index];
+                            let bpm = displayed_bpm(deck, performer);
+                            let percent = displayed_bpm_percent(deck, performer);
+                            (
+                                bpm.map(|bpm| format!("{bpm:.1}")),
+                                bpm.zip(percent).map(|(bpm, percent)| {
+                                    let initial = bpm / (1.0 + percent / 100.0);
+                                    let tenths = (bpm * 10.0).round() - (initial * 10.0).round();
+                                    format!("{:+.1} BPM  ({percent:+.2}%)", tenths / 10.0)
+                                }),
+                            )
+                        }
+                        DeckAdjustment::Key => (
+                            deck.key.as_deref().map(open_key),
+                            deck.key_offset
+                                .map(|offset| format!("{offset:+} semitones")),
+                        ),
+                    };
+                    draw_value_overlay(canvas, label.as_deref().unwrap_or("—"), offset.as_deref());
+                } else if self.loop_overlays[i] {
+                    // djay's loop label comes with SYSTEM ONE telemetry (decks A/B with a
+                    // track). Decks C/D get it from the PERFORMER loop; otherwise show a dash
+                    // so touching the knob always answers.
+                    let label = deck
+                        .loop_label
+                        .clone()
+                        .filter(|label| !label.is_empty())
+                        .or_else(|| performer_loop_label(&self.performer_decks[index]))
+                        .unwrap_or_else(|| "Loop —".into());
+                    draw_value_overlay(canvas, &label, None);
+                }
+            }
+            canvas.restore();
+        }
+    }
+
     pub fn draw(
         &self,
         views: &mut ControllerScreens,
         encdr: &encdr::Encdr,
         backlog_limit: usize,
     ) -> Result<(), String> {
-        let highlighted_row = self.browser_highlight();
-        let render = |canvas: &Canvas, first: usize, count: usize| {
-            canvas.clear(Color::from_rgb(8, 11, 14));
-            for position in 0..count {
-                let i = first + position;
-                let x = position as f32 * SCREEN_W;
-                canvas.save();
-                canvas.translate((x, 0.0));
-                canvas.clip_rect(Rect::from_wh(SCREEN_W, SCREEN_H), None, None);
-                if self.browser_screens[i] {
-                    if self.library_navigation_pending() {
-                        fill(
-                            canvas,
-                            0.0,
-                            0.0,
-                            SCREEN_W,
-                            SCREEN_H,
-                            Color::from_rgb(12, 16, 20),
-                        );
-                        draw_value_overlay(canvas, "Opening list…", None);
-                    } else {
-                        draw_browser(
-                            canvas,
-                            self.active_decks[i],
-                            &self.library,
-                            highlighted_row,
-                            &self.row_covers,
-                            self.browser_sort,
-                        );
-                        if let Some(label) = self.jump_popup_label(i, Instant::now()) {
-                            let unit = (self.browser_sort.kind == 1).then_some("BPM");
-                            draw_value_overlay(canvas, label, unit);
-                        } else if self.browser_sort_menu[i] {
-                            draw_browser_sort(canvas, self.browser_sort);
-                        }
-                    }
-                    if self.load_warnings[i] {
-                        draw_load_warning(canvas);
-                    }
-                } else {
-                    let index = self.active_decks[i];
-                    let deck = &self.decks[index];
-                    let comment = self
-                        .track_comments
-                        .get(deck.title.as_deref(), deck.artist.as_deref());
-                    draw_deck(
-                        canvas,
-                        index,
-                        deck,
-                        self.cover(index),
-                        &self.performer_decks[index],
-                        self.performer_palette.as_deref(),
-                        DETAIL_WINDOWS[self.detail_zoom[i]],
-                        comment,
-                    );
-                    if let Some(mode) = self.deck_adjustment[i] {
-                        let (label, offset) = match mode {
-                            DeckAdjustment::Bpm => {
-                                let performer = &self.performer_decks[index];
-                                let bpm = displayed_bpm(deck, performer);
-                                let percent = displayed_bpm_percent(deck, performer);
-                                (
-                                    bpm.map(|bpm| format!("{bpm:.1}")),
-                                    bpm.zip(percent).map(|(bpm, percent)| {
-                                        let initial = bpm / (1.0 + percent / 100.0);
-                                        let tenths =
-                                            (bpm * 10.0).round() - (initial * 10.0).round();
-                                        format!("{:+.1} BPM  ({percent:+.2}%)", tenths / 10.0)
-                                    }),
-                                )
-                            }
-                            DeckAdjustment::Key => (
-                                deck.key.as_deref().map(open_key),
-                                deck.key_offset
-                                    .map(|offset| format!("{offset:+} semitones")),
-                            ),
-                        };
-                        draw_value_overlay(
-                            canvas,
-                            label.as_deref().unwrap_or("—"),
-                            offset.as_deref(),
-                        );
-                    } else if self.loop_overlays[i]
-                        && let Some(label) =
-                            deck.loop_label.as_deref().filter(|label| !label.is_empty())
-                    {
-                        draw_value_overlay(canvas, label, None);
-                    }
-                }
-                canvas.restore();
-            }
-        };
+        let render =
+            |canvas: &Canvas, first: usize, count: usize| self.render(canvas, first, count);
         match views {
             ControllerScreens::Dual(view) => view.draw(encdr, |canvas| render(canvas, 0, 2)),
             ControllerScreens::Single(view) => view.draw(encdr, |canvas| render(canvas, 0, 1)),

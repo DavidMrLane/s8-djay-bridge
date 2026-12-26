@@ -150,10 +150,10 @@ the S8 waits for djay to send their contents.
 | --- | --- |
 | Hotcue | Set or jump to any of eight hotcues. Shift + tap schedules a cue jump. Shift + hold for about half a second deletes the cue. |
 | Loop | Select an auto-loop of ¼, ½, 1, 2, 4, 8, 16, or 32 beats. |
-| Freeze | Trigger the eight slices in djay's Slicer mode. |
+| Freeze | Open djay's Looper (S8). The pads start and stop loops in djay's track colours, the four deck faders set that side's four track volumes with soft takeover, Browse picks the Looper pack, and pressing Freeze again moves through the three loop pages. Shift + Freeze triggers the eight slices in djay's Slicer mode. |
 | Remix | Trigger eight sampler slots using djay's configured hold behavior. |
 | Four deck faders and On buttons | Adjust and mute the selected deck's four Neural Mix stems. In Browse, On 1 reverses the sort direction while the sort menu is open, and On 4 toggles track preview. |
-| FX Select and FX 1–4 | FX Select cycles the first effect. FX 1 resets all effects, and FX 2–4 toggle the three effect slots. |
+| FX Select and FX 1–4 | FX Select cycles the first effect; its LED is dim at rest and full while held. FX 1 resets all effects, and FX 2–4 toggle the three effect slots. |
 | Four FX knobs | The first controls dry/wet for all three slots. The other three control the individual effect parameters. |
 
 ### Mixer and hardware feedback
@@ -167,8 +167,9 @@ the S8 waits for djay to send their contents.
 
 - **Deck information.** Both 480 × 272 screens show artwork, title, artist, elapsed time and duration, musical key, BPM, tempo percentage, and track comments when available from the local djay library.
 - **Waveforms.** Each deck view has a whole-track overview and a scrolling colour detail view with playhead, beat grid, hotcues, temporary cue, and active-loop shading as telemetry supplies them. Use the screen-side zoom buttons to choose a detail window of 3, 6, 12, 24, or 48 seconds. The default is 12 seconds.
-- **Independent Browse views.** Turn or press Browse to open the library on that side, or toggle it with the top-right screen button. Both sides can show the library at once. Scroll through folders and playlists, press Back to go up a level, and press Browse on a track to load it onto that side's selected deck. A successful load returns that screen to its deck view.
+- **Independent Browse views.** Touch, turn or press Browse to open the library on that side (a view opened by touch closes 3 seconds after release), or toggle it with the top-right screen button. Both sides can show the library at once. Scroll through folders and playlists, press Back to go up a level, and press Browse on a track to load it onto that side's selected deck. A successful load returns that screen to its deck view.
 - **Library details, sorting, and preview.** See the current folder or playlist, highlighted row, artwork when available, track counts, and title, artist, BPM, and key. Sort ascending or descending by title, BPM, artist, key, rating, length, year, date added, genre, comment, or track number. Use the fourth screen encoder to scrub the preview.
+- **Deck screen details.** Key and BPM tags (key coloured by the Camelot wheel), a blinking red countdown in the last 30 seconds, the played part of the overview dimmed, the playhead 20 % left of centre, and djay's cue names on the detail waveform. With the four-deck feed, decks C/D also show their loop, hot cues, beat grid, and track title. See [docs/CHANGES.md](docs/CHANGES.md) for before/after screens.
 - **Load protection.** The S8 warns before loading onto a playing deck. Pause the deck and retry to load the selected track.
 
 ### Bridge and display telemetry
@@ -176,6 +177,11 @@ the S8 waits for djay to send their contents.
 - The bridge creates its virtual CoreMIDI ports on a dedicated MIDI thread before waiting for the S8. Hardware events reach that thread through a crossbeam channel.
 - The version-specific SYSTEM ONE feed uses the `Rane SYSTEM ONE Port 2` endpoint identity. The bridge waits for djay's identification packet, sends one peer-identification keepalive, reassembles SysEx fragments, and decodes the protobuf fields used by the displays.
 - Skia renders both screens at up to 60 FPS and skips frame submissions while frames are queued. The optional GPU setup and experimental C/D display feed are described above.
+
+## Companion apps
+
+- **[Looper Pack Maker](tools/looper-pack-maker)** replaces the loops of an installed djay Looper pack with your own, flags loops that don't match the pack's tempo, and keeps a backup of the original. Build it with `tools/looper-pack-maker/make-app.sh`.
+- **[S8 Panel](tools/s8-panel)** is a small window with buttons for starting djay and the bridge, rebuilding, and running the `.command` scripts in the project folder. Build it with `tools/s8-panel/make-app.sh`.
 
 ## Acknowledgements
 

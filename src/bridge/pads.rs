@@ -190,7 +190,7 @@ impl PadMode {
         match self {
             Self::HotCue => 0,
             Self::Loop => 1,
-            Self::Freeze => 2,
+            Self::Freeze | Self::Looper => 2,
             Self::Remix | Self::Stems => 3,
         }
     }
@@ -204,6 +204,8 @@ impl PadMode {
             Self::Remix => PadAction::Control(104 + pad),
             Self::Stems if pad < 4 => PadAction::Control(64 + pad),
             Self::Stems => PadAction::Solo(vec![0xbe, 32 + deck as u8 * 4 + (pad - 4), 127]),
+            // Looper pads are handled before this, with their own page layout.
+            Self::Looper => PadAction::Control(cc),
         }
     }
 }

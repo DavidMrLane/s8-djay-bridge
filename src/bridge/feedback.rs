@@ -9,6 +9,7 @@ pub(super) fn refresh(
     devices: [encdr::core::event::DeviceId; 2],
     side_control: [bool; 2],
     trace_needle_drop: bool,
+    looper_pages: [u8; 2],
 ) {
     let screen_count = controller.screen_count();
     for (index, &active) in ui.active_decks[..screen_count].iter().enumerate() {
@@ -38,6 +39,12 @@ pub(super) fn refresh(
                 deck,
                 decks[active].hotcue_feedback | flashing,
                 flashing_off,
+            ))
+        } else if decks[active].pad_mode == PadMode::Looper {
+            Some(super::looper::looper_pad_values(
+                index,
+                looper_pages[index],
+                &ui.looper_playing,
             ))
         } else if decks[active].pad_mode == PadMode::Stems {
             Some(stem_pad_values(

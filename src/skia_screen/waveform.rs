@@ -17,12 +17,34 @@ pub(super) fn draw_performer_overview(
     duration: Option<f64>,
     accent: Color,
 ) {
+    // The PERFORMER overview only fills the middle rows of its 16-row image; stretch the used
+    // rows to the overview's full height so it reads like decks A/B.
+    let used_rows = deck
+        .overview
+        .iter()
+        .map(|column| column.height)
+        .max()
+        .unwrap_or(0);
     if let Some(image) = &deck.overview_image {
+        let used = f32::from(used_rows.clamp(4, 16));
+        let height = OVERVIEW_HEIGHT * 16.0 / used;
+        canvas.save();
+        canvas.clip_rect(
+            Rect::from_xywh(0.0, OVERVIEW_TOP, SCREEN_W, OVERVIEW_HEIGHT),
+            None,
+            None,
+        );
         draw_waveform_image(
             canvas,
             image,
-            Rect::from_xywh(0.0, OVERVIEW_TOP, SCREEN_W, OVERVIEW_HEIGHT),
+            Rect::from_xywh(
+                0.0,
+                OVERVIEW_TOP + (OVERVIEW_HEIGHT - height) / 2.0,
+                SCREEN_W,
+                height,
+            ),
         );
+        canvas.restore();
         return;
     }
     let mut partial = [performer::Column::default(); 240];
@@ -34,7 +56,7 @@ pub(super) fn draw_performer_overview(
         for (&start_ms, tile) in &deck.detail {
             for (i, &column) in tile.columns.iter().enumerate() {
                 let ms = f64::from(start_ms)
-                    + i as f64 * performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64;
+                    + i as f64 * deck.tile_ms() / performer::DETAIL_WIDTH as f64;
                 let x = (ms / (duration * 1000.0) * partial.len() as f64) as usize;
                 if let Some(bin) = partial.get_mut(x)
                     && column.height > bin.height
@@ -46,6 +68,16 @@ pub(super) fn draw_performer_overview(
         (partial.as_slice(), 72.0)
     } else {
         return;
+    };
+    // Normalise to the tallest column so the overview uses its full height.
+    let tallest = columns
+        .iter()
+        .map(|column| f32::from(column.height))
+        .fold(0.0, f32::max);
+    let max_height = if tallest > 0.0 {
+        tallest.min(max_height)
+    } else {
+        max_height
     };
     let width = SCREEN_W / columns.len() as f32;
     for (x, column) in columns
@@ -75,8 +107,8 @@ pub(super) fn draw_performer_detail(
     duration: Option<f64>,
     accent: Color,
 ) {
-    let first_ms = (elapsed - seconds / 2.0) * 1000.0;
-    let width = (performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64 / (seconds * 1000.0)
+    let first_ms = (elapsed - seconds * PLAYHEAD_FRACTION) * 1000.0;
+    let width = (deck.tile_ms() / performer::DETAIL_WIDTH as f64 / (seconds * 1000.0)
         * f64::from(SCREEN_W)) as f32;
     let last_ms = first_ms + seconds * 1000.0;
     canvas.save();
@@ -97,7 +129,7 @@ pub(super) fn draw_performer_detail(
                     .detail
                     .range(..=ms as u32)
                     .next_back()
-                    .is_some_and(|(&start, _)| ms < f64::from(start) + performer::DETAIL_TILE_MS)
+                    .is_some_and(|(&start, _)| ms < f64::from(start) + deck.tile_ms())
             {
                 continue;
             }
@@ -111,7 +143,7 @@ pub(super) fn draw_performer_detail(
     }
     for (&start_ms, tile) in deck
         .detail
-        .range((first_ms - performer::DETAIL_TILE_MS).max(0.0) as u32..=last_ms as u32)
+        .range((first_ms - deck.tile_ms()).max(0.0) as u32..=last_ms as u32)
     {
         if let Some(image) = &tile.image {
             let x = ((f64::from(start_ms) - first_ms) / (seconds * 1000.0) * f64::from(SCREEN_W))
@@ -133,7 +165,7 @@ pub(super) fn draw_performer_detail(
                 continue;
             }
             let ms = f64::from(start_ms)
-                + index as f64 * performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64;
+                + index as f64 * deck.tile_ms() / performer::DETAIL_WIDTH as f64;
             let x = ((ms - first_ms) / (seconds * 1000.0) * f64::from(SCREEN_W)) as f32;
             if (0.0..SCREEN_W).contains(&x) {
                 let h = f32::from(column.height) / 72.0 * (DETAIL_HEIGHT - 8.0);
@@ -158,7 +190,7 @@ pub(super) fn draw_detail(canvas: &Canvas, d: &DeckUpdate, seconds: f64) {
         0.0
     };
     let span = seconds * RATE;
-    let start = center - span / 2.0;
+    let start = center - span * PLAYHEAD_FRACTION;
     if !start.is_finite() || start + span >= u32::MAX as f64 {
         return;
     }

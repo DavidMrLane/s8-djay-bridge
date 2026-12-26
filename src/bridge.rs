@@ -24,8 +24,12 @@ use touch_strip::TouchStrip;
 
 use std::{collections::HashMap, time::Instant};
 mod browser;
+mod decks_cd;
 mod incoming;
 mod input;
+mod looper;
+use decks_cd::DecksCdState;
+use looper::LooperState;
 const MIXER_CUES: [&str; 4] = ["mixer_cue_a", "mixer_cue_b", "mixer_cue_c", "mixer_cue_d"];
 const MIXER_FILTERS: [&str; 4] = [
     "mixer_filter_on_a",
@@ -71,6 +75,8 @@ struct Bridge {
     controller: Controller,
     encdr: Encdr,
     deleted_hot_cues: [u8; 4],
+    looper: LooperState,
+    decks_cd: DecksCdState,
 }
 pub(crate) fn run() -> Result<()> {
     // The stock mapping has Up/Down buttons. CC71 is only available
@@ -236,6 +242,8 @@ pub(crate) fn run() -> Result<()> {
         controller,
         encdr,
         deleted_hot_cues: [0; 4],
+        looper: LooperState::default(),
+        decks_cd: DecksCdState::default(),
     };
     loop {
         let tick_started = std::time::Instant::now();
@@ -249,6 +257,8 @@ pub(crate) fn run() -> Result<()> {
         bridge.sync_control(side_control, has_control);
         bridge.process_input(&events, side_control);
         bridge.tick_controls();
+        bridge.tick_looper();
+        bridge.tick_decks_cd();
         bridge.process_feedback(&state_rx, has_control);
         bridge.tick_browser();
         bridge.refresh_leds(side_control, has_control);
@@ -415,7 +425,20 @@ impl Bridge {
                 self.devices,
                 side_control,
                 self.trace_needle_drop,
+                self.looper.page,
             );
+            for side in 0..self.controller.screen_count() {
+                if side_control[side]
+                    && let Some(value) = self.looper_freeze_led(side)
+                {
+                    self.encdr.set_led_in_group(
+                        self.devices[side],
+                        self.controller.deck_led_group(side),
+                        "freeze_blue",
+                        value,
+                    );
+                }
+            }
         }
 
         // Both mixers use C/A/B/D order. Only send the 44 meter bytes to

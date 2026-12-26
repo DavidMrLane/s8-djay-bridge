@@ -7,7 +7,11 @@ impl Bridge {
     ) {
         let device = self.devices[0];
         while let Ok(feedback) = state_rx.try_recv() {
+            if self.looper_feedback(&feedback) {
+                continue;
+            }
             match feedback {
+                midi::Feedback::LooperSample { .. } | midi::Feedback::LooperVolume { .. } => {}
                 midi::Feedback::MixerFilter { channel, enabled } => {
                     // The S8 feature report selects active or idle, with the
                     // firmware supplying the dim idle brightness.
@@ -94,6 +98,7 @@ impl Bridge {
                     if deck >= 2 {
                         self.ui.performer_decks[deck].clear_overview();
                     }
+                    self.cd_track_loaded(deck, self.pending_track_load[deck].is_some());
                     if let Some((track, cover)) = self.pending_track_load[deck].take() {
                         if !self.decks[deck].has_track_telemetry {
                             self.decks[deck].playing = false;
@@ -125,6 +130,7 @@ impl Bridge {
                     }
                 }
                 midi::Feedback::Performer { deck, update } => {
+                    self.cd_performer_info(deck, &update);
                     match &update {
                         performer::Update::Playhead { position_ms } => {
                             if self.ui.performer_decks[deck]

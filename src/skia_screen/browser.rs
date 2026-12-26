@@ -86,10 +86,12 @@ pub(super) fn draw_browser(
         Color::from_rgb(12, 16, 20),
     );
     fill(canvas, 0.0, 0.0, SCREEN_W, 3.0, accent);
+    // Blue folder before the current list's name, so you can see where you are.
+    draw_folder(canvas, 3.0, 7.0, 18.0, 14.0, FOLDER_BLUE);
     text(
         canvas,
-        &fit_width(&library.title.to_uppercase(), 378.0, 15.0),
-        2.0,
+        &fit_width(&library.title.to_uppercase(), 354.0, 15.0),
+        26.0,
         19.0,
         15.0,
         Color::WHITE,
@@ -157,7 +159,9 @@ pub(super) fn draw_browser(
             }
             30.0
         } else {
-            2.0
+            // Folders and playlists get the blue folder too.
+            draw_folder(canvas, 4.0, y + 8.0, 17.0, 13.0, FOLDER_BLUE);
+            26.0
         };
         text(
             canvas,

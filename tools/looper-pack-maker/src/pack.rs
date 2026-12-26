@@ -1,0 +1,554 @@
+//! djay Pro Looper pack format: a folder named after the pack id with 8 tracks × up to
+//! 6 loops (FLAC), `image.jpg` (512×512) and `index.json`.
+
+use crate::audio::{self, Audio};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const TRACKS: usize = 8;
+pub const SLOTS: usize = 6;
+/// Lengths djay's own packs use, in bars of 4/4.
+pub const BAR_CHOICES: [u32; 5] = [1, 2, 4, 8, 16];
+/// How far (as a fraction) a loop may be from a whole bar length and still pass.
+pub const TOLERANCE: f64 = 0.02;
+pub const CATEGORIES: [&str; 6] = ["Drums", "Percussion", "Bass", "Melody", "Vocals", "FX"];
+/// Marks packs made by this app, so only those can be deleted from it.
+const MARKER: &str = ".looper-pack-maker";
+const CONTENT_PACKS: &str =
+    "Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Application Support/djay Pro/Content Packs";
+
+#[derive(Clone)]
+pub struct Loop {
+    /// File name without extension, as imported.
+    pub name: String,
+    pub audio: Arc<Audio>,
+}
+
+impl Loop {
+    pub fn seconds(&self) -> f64 {
+        self.audio.seconds()
+    }
+}
+
+/// Result of checking a loop against the pack tempo.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fit {
+    /// Close enough to `bars` whole bars.
+    Bars(u32),
+    /// Not a whole bar length at this tempo; `measured` is in bars.
+    OffTempo { measured: f64 },
+}
+
+pub fn fit(seconds: f64, bpm: f64) -> Fit {
+    let measured = seconds * bpm / 240.0;
+    for bars in BAR_CHOICES {
+        if ((measured - f64::from(bars)) / f64::from(bars)).abs() <= TOLERANCE {
+            return Fit::Bars(bars);
+        }
+    }
+    Fit::OffTempo { measured }
+}
+
+/// The tempo a loop most likely has: the whole-bar length nearest the pack tempo.
+pub fn loop_bpm(seconds: f64, pack_bpm: f64) -> f64 {
+    BAR_CHOICES
+        .iter()
+        .map(|&bars| f64::from(bars) * 240.0 / seconds)
+        .min_by(|a, b| (a - pack_bpm).abs().total_cmp(&(b - pack_bpm).abs()))
+        .unwrap_or(pack_bpm)
+}
+
+pub fn bar_frames(bars: u32, bpm: f64) -> usize {
+    (f64::from(bars) * 240.0 / bpm * f64::from(audio::RATE)).round() as usize
+}
+
+/// Track label and djay category guessed from a file name.
+pub fn classify(name: &str) -> (&'static str, &'static str) {
+    const RULES: &[(&[&str], &str, &str)] = &[
+        (&["kick", "kik", "bd "], "Kicks", "Drums"),
+        (&["clap", "snare", "snr"], "Claps", "Percussion"),
+        (&["hat", "hh", "top", "shaker", "ride", "cymbal", "crash"], "Hats", "Drums"),
+        (&["perc", "conga", "bongo", "tom", "rim", "cowbell"], "Percs", "Percussion"),
+        (&["drum", "beat", "groove"], "Drums", "Drums"),
+        (&["bass", "sub", "808"], "Bass", "Bass"),
+        (&["arp"], "Arp", "Melody"),
+        (&["pad", "string", "atmo"], "Pad", "Melody"),
+        (&["lead", "pluck", "stab"], "Lead", "Melody"),
+        (&["chord", "keys", "piano", "organ", "rhodes"], "Keys", "Melody"),
+        (&["guitar", "gtr"], "Guitar", "Melody"),
+        (&["sax", "horn", "brass", "trumpet", "flute"], "Horns", "Melody"),
+        (&["synth", "melod", "seq"], "Synth", "Melody"),
+        (&["vox", "vocal", "voice", "chant", "acapella", "acappella"], "Vocals", "Vocals"),
+        (&["fx", "riser", "rise", "sweep", "impact", "noise", "drop", "uplifter", "downlifter"], "Fx", "FX"),
+    ];
+    let lower = format!("{} ", name.to_lowercase().replace(['_', '-', '.'], " "));
+    for (keys, label, category) in RULES {
+        if keys.iter().any(|k| lower.contains(k)) {
+            return (label, category);
+        }
+    }
+    ("Loops", "Melody")
+}
+
+/// Canonical left-to-right order of track labels, like djay's own packs.
+pub fn label_rank(label: &str) -> usize {
+    const ORDER: [&str; 17] = [
+        "Kicks", "Claps", "Hats", "Percs", "Drums", "Bass", "Arp", "Lead", "Synth", "Keys", "Pad",
+        "Guitar", "Horns", "Loops", "Vocals", "Fx", "",
+    ];
+    ORDER.iter().position(|l| *l == label).unwrap_or(ORDER.len())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Index {
+    pub name: String,
+    pub summary: String,
+    #[serde(serialize_with = "whole_number")]
+    pub bpm: f64,
+    #[serde(rename = "keySignatureIndex")]
+    pub key_signature_index: u32,
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub tracks: Vec<IndexTrack>,
+}
+
+/// djay writes the pack tempo as an integer ("bpm": 124).
+fn whole_number<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u32(value.round() as u32)
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct IndexTrack {
+    pub category: String,
+    pub samples: Vec<IndexSample>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct IndexSample {
+    #[serde(rename = "fileName")]
+    pub file_name: String,
+    pub duration: f64,
+}
+
+pub struct Track {
+    pub label: String,
+    pub category: String,
+    pub slots: [Option<Loop>; SLOTS],
+}
+
+pub struct Draft {
+    pub name: String,
+    pub author: String,
+    pub bpm: f64,
+    pub image: Option<PathBuf>,
+    pub tracks: Vec<Track>,
+}
+
+pub fn content_packs_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("no hay carpeta de usuario")?;
+    Ok(PathBuf::from(home).join(CONTENT_PACKS))
+}
+
+pub struct Summary {
+    pub included: usize,
+    pub skipped: Vec<String>,
+}
+
+/// Where the untouched copy of each pack is kept before its loops are replaced.
+pub fn backups_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("no hay carpeta de usuario")?;
+    Ok(PathBuf::from(home).join("Library/Application Support/Looper Pack Maker/originals"))
+}
+
+/// Fills `staging` with the pack: FLACs, index.json and image.jpg.
+fn build(draft: &Draft, staging: &Path, id: &str, cover: &[u8]) -> Result<Summary> {
+    let mut summary = Summary { included: 0, skipped: Vec::new() };
+    let mut tracks = Vec::new();
+    let mut used_labels: Vec<String> = Vec::new();
+    let silent = |staging: &Path, label: &str, slot: usize| -> Result<IndexSample> {
+        // djay's packs always have 8 tracks × 6 loops, so a free slot gets one silent bar.
+        let frames = bar_frames(1, draft.bpm);
+        let file_name = format!("{} vacio {}.flac", clean_file_name(label), slot + 1);
+        std::fs::write(staging.join(&file_name), audio::encode_flac(&Audio { samples: vec![0.0; frames * 2] })?)?;
+        Ok(IndexSample { file_name, duration: rounded(frames) })
+    };
+    for track in &draft.tracks {
+        let base = if track.label.trim().is_empty() { "Pista".to_string() } else { track.label.trim().to_string() };
+        let repeat = used_labels.iter().filter(|l| **l == base).count();
+        used_labels.push(base.clone());
+        let label = if repeat == 0 { base } else { format!("{base} {}", repeat + 1) };
+        let mut samples = Vec::new();
+        for (slot, entry) in track.slots.iter().enumerate() {
+            let Some(entry) = entry else {
+                samples.push(silent(staging, &label, slot)?);
+                continue;
+            };
+            let Fit::Bars(bars) = fit(entry.seconds(), draft.bpm) else {
+                summary.skipped.push(entry.name.clone());
+                samples.push(silent(staging, &label, slot)?);
+                continue;
+            };
+            let frames = bar_frames(bars, draft.bpm);
+            // Files keep the user's loop name, so the S8 can show it next to djay's name.
+            let stem = clean_file_name(entry.name.trim());
+            let stem = if stem.is_empty() { format!("{label} {}", slot + 1) } else { stem };
+            let mut file_name = format!("{stem}.flac");
+            let mut copy = 2;
+            while staging.join(&file_name).exists() {
+                file_name = format!("{stem} {copy}.flac");
+                copy += 1;
+            }
+            std::fs::write(staging.join(&file_name), audio::encode_flac(&entry.audio.fit(frames))?)?;
+            samples.push(IndexSample { file_name, duration: rounded(frames) });
+            summary.included += 1;
+        }
+        tracks.push(IndexTrack { category: track.category.clone(), samples });
+    }
+    if summary.included == 0 {
+        bail!("no hay loops a tempo para guardar");
+    }
+    let index = Index {
+        name: draft.name.trim().to_string(),
+        summary: if draft.author.trim().is_empty() { "Custom".into() } else { draft.author.trim().into() },
+        bpm: draft.bpm.round(),
+        key_signature_index: 0,
+        id: id.to_string(),
+        kind: "looperPack".into(),
+        tracks,
+    };
+    std::fs::write(staging.join("index.json"), serde_json::to_vec_pretty(&index)?)?;
+    std::fs::write(staging.join("image.jpg"), cover)?;
+    Ok(summary)
+}
+
+/// djay only loads Looper packs it knows, so custom loops go inside one of the user's
+/// downloaded packs. The original is copied to `backups` first (once) so it can be restored.
+pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result<Summary> {
+    if draft.name.trim().is_empty() {
+        bail!("ponle nombre al pack");
+    }
+    if target.own {
+        bail!("elige uno de los packs de djay como destino");
+    }
+    if (draft.bpm - target.bpm).abs() > 0.01 {
+        bail!("el BPM debe ser el del pack destino ({})", target.bpm);
+    }
+    let backup = backups.join(&target.id);
+    if !backup.exists() {
+        std::fs::create_dir_all(backups)?;
+        let tmp = backups.join(format!(".{}.tmp", target.id));
+        let _ = std::fs::remove_dir_all(&tmp);
+        copy_dir(&target.dir, &tmp).context("no se pudo respaldar el pack original")?;
+        std::fs::rename(&tmp, &backup)?;
+    }
+    let cover = match &draft.image {
+        Some(path) => cover(Some(path))?,
+        None => std::fs::read(backup.join("image.jpg")).or_else(|_| cover(None))?,
+    };
+    let parent = target.dir.parent().context("carpeta de packs no válida")?;
+    let staging = parent.join(format!(".{}.tmp", target.id));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).with_context(|| format!("no se pudo escribir en {}", parent.display()))?;
+    let summary = match build(draft, &staging, &target.id, &cover) {
+        Ok(summary) => summary,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    swap(&staging, &target.dir)?;
+    Ok(summary)
+}
+
+/// Puts the backed-up original pack back.
+pub fn restore(target: &Installed, backups: &Path) -> Result<()> {
+    let backup = backups.join(&target.id);
+    if !backup.exists() {
+        bail!("no hay respaldo de este pack");
+    }
+    let parent = target.dir.parent().context("carpeta de packs no válida")?;
+    let staging = parent.join(format!(".{}.tmp", target.id));
+    let _ = std::fs::remove_dir_all(&staging);
+    copy_dir(&backup, &staging)?;
+    swap(&staging, &target.dir)?;
+    std::fs::remove_dir_all(&backup)?;
+    Ok(())
+}
+
+/// Replaces `dir` with `staging` so djay never sees a half-written pack.
+fn swap(staging: &Path, dir: &Path) -> Result<()> {
+    let old = dir.with_file_name(format!(
+        ".{}.old",
+        dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    ));
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(dir, &old).with_context(|| format!("no se pudo reemplazar {}", dir.display()))?;
+    if let Err(e) = std::fs::rename(staging, dir) {
+        let _ = std::fs::rename(&old, dir);
+        return Err(e.into());
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)?.flatten() {
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+fn rounded(frames: usize) -> f64 {
+    (frames as f64 / f64::from(audio::RATE) * 1000.0).round() / 1000.0
+}
+
+fn clean_file_name(name: &str) -> String {
+    name.chars().filter(|c| !matches!(c, '/' | ':' | '\\')).collect()
+}
+
+fn cover(path: Option<&Path>) -> Result<Vec<u8>> {
+    let image = match path {
+        Some(path) => image::open(path)
+            .with_context(|| format!("no se pudo abrir la imagen {}", path.display()))?
+            .resize_to_fill(512, 512, image::imageops::FilterType::Lanczos3)
+            .to_rgb8(),
+        None => image::RgbImage::from_fn(512, 512, |x, y| {
+            let t = (x + y) as f32 / 1022.0;
+            image::Rgb([(40.0 + 120.0 * t) as u8, 20, (120.0 - 60.0 * t) as u8])
+        }),
+    };
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&image)?;
+    Ok(bytes)
+}
+
+#[derive(Clone)]
+pub struct Installed {
+    pub id: String,
+    pub name: String,
+    pub bpm: f64,
+    pub dir: PathBuf,
+    /// Made as a separate folder by an earlier version of this app (djay ignores these).
+    pub own: bool,
+    /// One of djay's packs whose loops this app replaced; the original is backed up.
+    pub modified: bool,
+}
+
+/// Loop names and files of an installed pack, by track, for listening to it.
+pub fn pack_loops(dir: &Path) -> Result<Vec<(String, Vec<(String, PathBuf)>)>> {
+    let index: Index = serde_json::from_slice(&std::fs::read(dir.join("index.json")).context("falta index.json")?)
+        .context("index.json no válido")?;
+    Ok(index
+        .tracks
+        .into_iter()
+        .map(|track| {
+            let loops = track
+                .samples
+                .into_iter()
+                .map(|s| (s.file_name.trim_end_matches(".flac").to_string(), dir.join(&s.file_name)))
+                .collect();
+            (track.category, loops)
+        })
+        .collect())
+}
+
+pub fn list_installed() -> Result<Vec<Installed>> {
+    let dir = content_packs_dir()?;
+    let backups = backups_dir()?;
+    let mut packs = Vec::new();
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("no se pudo leer {}", dir.display()))?.flatten() {
+        let id = entry.file_name().to_string_lossy().to_string();
+        if !id.starts_with("looper-pack-") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path().join("index.json")) else { continue };
+        let Ok(index) = serde_json::from_slice::<Index>(&bytes) else { continue };
+        packs.push(Installed {
+            name: index.name,
+            bpm: index.bpm,
+            own: entry.path().join(MARKER).exists(),
+            modified: backups.join(&id).exists(),
+            dir: entry.path(),
+            id,
+        });
+    }
+    packs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(packs)
+}
+
+/// Moves a separate-folder pack (which djay ignores) to the Trash.
+pub fn delete(pack: &Installed) -> Result<()> {
+    if !pack.own {
+        bail!("solo se pueden borrar packs creados con esta app");
+    }
+    trash::delete(&pack.dir).map_err(|e| anyhow::anyhow!("no se pudo mover a la Papelera: {e}"))
+}
+
+/// Saves a pack folder as a `.zip` (the folder at the root of the archive).
+pub fn export_zip(dir: &Path, target: &Path) -> Result<()> {
+    let id = dir.file_name().context("carpeta sin nombre")?.to_string_lossy().to_string();
+    let file = std::fs::File::create(target)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut names: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
+    names.sort_by_key(|e| e.file_name());
+    for entry in names {
+        if !entry.path().is_file() || entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        zip.start_file(format!("{id}/{name}"), options)?;
+        zip.write_all(&std::fs::read(entry.path())?)?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
+pub struct Opened {
+    pub name: String,
+    pub author: String,
+    pub bpm: f64,
+    pub tracks: Vec<(String, String, Vec<(usize, Loop)>)>,
+}
+
+/// Reads an exported pack `.zip` back into the editor (silent filler loops are skipped).
+pub fn open_zip(source: &Path) -> Result<Opened> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(source)?)?;
+    let mut files = std::collections::HashMap::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(name) = entry.enclosed_name().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        files.insert(name, bytes);
+    }
+    let index: Index = serde_json::from_slice(files.get("index.json").context("el .zip no tiene index.json")?)
+        .context("index.json no válido")?;
+    let tmp = std::env::temp_dir().join("looper-pack-maker-open");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let mut tracks = Vec::new();
+    for track in &index.tracks {
+        let mut label = String::new();
+        let mut loops = Vec::new();
+        for (slot, sample) in track.samples.iter().enumerate() {
+            if sample.file_name.contains(" vacio ") {
+                continue;
+            }
+            let Some(bytes) = files.get(&sample.file_name) else { continue };
+            let path = tmp.join(&sample.file_name);
+            std::fs::write(&path, bytes)?;
+            let name = sample.file_name.trim_end_matches(".flac").to_string();
+            if label.is_empty() {
+                label = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string();
+            }
+            loops.push((slot.min(SLOTS - 1), Loop { name, audio: Arc::new(audio::decode(&path)?) }));
+        }
+        tracks.push((label, track.category.clone(), loops));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(Opened { name: index.name, author: index.summary, bpm: index.bpm, tracks })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_matches_djay_lengths() {
+        // Electro Swing, 124 BPM: 1.936 s = 1 bar, 3.871 s = 2 bars, 7.742 s = 4 bars.
+        assert_eq!(fit(1.936, 124.0), Fit::Bars(1));
+        assert_eq!(fit(3.871, 124.0), Fit::Bars(2));
+        assert_eq!(fit(7.742, 124.0), Fit::Bars(4));
+        assert!(matches!(fit(7.742, 128.0), Fit::OffTempo { .. }));
+        assert_eq!(bar_frames(4, 124.0), 341_419);
+        // 4 bars at 118 BPM is 8.136 s; in a 124 BPM pack it shows as ~118 BPM.
+        assert!((loop_bpm(8.136, 124.0) - 118.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn classify_names() {
+        assert_eq!(classify("Kicks 1").0, "Kicks");
+        assert_eq!(classify("120_Snare_Loop").0, "Claps");
+        assert_eq!(classify("OpenHat 3").0, "Hats");
+        assert_eq!(classify("Deep Sub Bass").0, "Bass");
+        assert_eq!(classify("Vox Chop").0, "Vocals");
+        assert_eq!(classify("Riser").0, "Fx");
+        assert_eq!(classify("Something").0, "Loops");
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    fn tone(seconds: f64) -> Vec<f32> {
+        (0..(seconds * f64::from(audio::RATE)) as usize)
+            .flat_map(|i| {
+                let v = (i as f32 * 440.0 * std::f32::consts::TAU / audio::RATE as f32).sin() * 0.5;
+                [v, v]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn installs_over_a_pack_and_restores_it() {
+        let root = std::env::temp_dir().join("lpm-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let packs = root.join("Content Packs");
+        let pack_dir = packs.join("looper-pack-electro-swing-124");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("index.json"), br#"{"name":"Electro Swing","summary":"Loopmasters","bpm":124,"keySignatureIndex":3,"id":"looper-pack-electro-swing-124","type":"looperPack","tracks":[]}"#).unwrap();
+        std::fs::write(pack_dir.join("image.jpg"), b"original image").unwrap();
+        std::fs::write(pack_dir.join("Kicks 1.flac"), b"original kick").unwrap();
+        let target = Installed { id: "looper-pack-electro-swing-124".into(), name: "Electro Swing".into(), bpm: 124.0, dir: pack_dir.clone(), own: false, modified: false };
+        let backups = root.join("originals");
+
+        let mut tracks: Vec<Track> = (0..TRACKS)
+            .map(|_| Track { label: "Kicks".into(), category: "Drums".into(), slots: Default::default() })
+            .collect();
+        tracks[0].slots[0] = Some(Loop { name: "a".into(), audio: Arc::new(Audio { samples: tone(1.936) }) });
+        tracks[1].slots[2] = Some(Loop { name: "b".into(), audio: Arc::new(Audio { samples: tone(3.0) }) });
+        let draft = Draft { name: "Mi Pack".into(), author: "".into(), bpm: 124.0, image: None, tracks };
+
+        let summary = install_over(&draft, &target, &backups).unwrap();
+        assert_eq!(summary.included, 1);
+        assert_eq!(summary.skipped, vec!["b".to_string()]);
+        let index: Index = serde_json::from_slice(&std::fs::read(pack_dir.join("index.json")).unwrap()).unwrap();
+        assert_eq!(index.id, "looper-pack-electro-swing-124");
+        assert_eq!(index.tracks.len(), 8);
+        assert!(index.tracks.iter().all(|t| t.samples.len() == SLOTS));
+        assert_eq!(index.tracks[0].samples[0].file_name, "a.flac");
+        assert_eq!(index.tracks[0].samples[0].duration, 1.935);
+        assert_eq!(audio::decode(&pack_dir.join("a.flac")).unwrap().frames(), bar_frames(1, 124.0));
+        assert_eq!(std::fs::read(pack_dir.join("image.jpg")).unwrap(), b"original image");
+        assert_eq!(std::fs::read(backups.join(&target.id).join("Kicks 1.flac")).unwrap(), b"original kick");
+
+        // A second install keeps the first backup (the true original).
+        install_over(&draft, &target, &backups).unwrap();
+        assert_eq!(std::fs::read(backups.join(&target.id).join("Kicks 1.flac")).unwrap(), b"original kick");
+
+        // Export, then open the zip back into the editor.
+        let zip_path = root.join("p.zip");
+        export_zip(&pack_dir, &zip_path).unwrap();
+        let opened = open_zip(&zip_path).unwrap();
+        assert_eq!(opened.name, "Mi Pack");
+        assert_eq!(opened.tracks[0].2[0].1.name, "a");
+        assert_eq!(opened.tracks[0].2.len(), 1);
+
+        restore(&target, &backups).unwrap();
+        assert_eq!(std::fs::read(pack_dir.join("Kicks 1.flac")).unwrap(), b"original kick");
+        assert!(!backups.join(&target.id).exists());
+        assert!(!packs.join(".looper-pack-electro-swing-124.old").exists());
+    }
+}

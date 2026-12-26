@@ -111,6 +111,7 @@ impl Bridge {
                     let _ = self.tx.send(message);
                 }
             }
+        } else if self.controller == Controller::S8 && self.looper_slider(name, value) {
         } else if let Some(mut message) = mapping::slider_message(&name, value) {
             if self.controller == Controller::S5 && name == "crossfader" {
                 message[2] = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
@@ -148,6 +149,21 @@ impl Bridge {
         match self.controller.input_name(name, side) {
             "left_loop_touch" => self.sides[0].loop_touched = touched,
             "right_loop_touch" => self.sides[1].loop_touched = touched,
+            name @ ("left_browse_touch" | "right_browse_touch") => {
+                let side = usize::from(name == "right_browse_touch");
+                if touched {
+                    self.sides[side].browse_touch_released = None;
+                    if !self.ui.browser_screens[side]
+                        && self.decks[self.ui.active_decks[side]].pad_mode != PadMode::Looper
+                        && self.ui.deck_adjustment[side].is_none()
+                    {
+                        self.ui.browser_screens[side] = true;
+                        self.sides[side].browse_touch_opened = true;
+                    }
+                } else if self.sides[side].browse_touch_opened {
+                    self.sides[side].browse_touch_released = Some(std::time::Instant::now());
+                }
+            }
             name @ ("left_screen_encoder_touch_1" | "right_screen_encoder_touch_1") => {
                 let side = usize::from(name == "right_screen_encoder_touch_1");
                 self.sides[side].sort_knob_touched = touched;
@@ -169,6 +185,27 @@ impl Bridge {
         pressed: bool,
     ) {
         let name = self.controller.input_name(name, side);
+        // FX Select has no state in djay: dim at rest, full while held.
+        if has_control
+            && self.controller == Controller::S8
+            && let Some(fx_side) = match name {
+                "left_fx_select" => Some(0),
+                "right_fx_select" => Some(1),
+                _ => None,
+            }
+        {
+            let value = if pressed {
+                LedValue::Bright
+            } else {
+                LedValue::Dim
+            };
+            self.encdr.set_led_in_group(
+                device,
+                self.controller.deck_led_group(fx_side),
+                "fx_select",
+                value,
+            );
+        }
         let name = match name {
             "left_screen_left_1"
                 if self.controller == Controller::S5 && self.ui.browser_screens[0] =>
@@ -212,7 +249,16 @@ impl Bridge {
                 if has_control {
                     let group = self.controller.deck_led_group(side);
                     update_deck_layer_led(&self.encdr, device, self.controller, side, active);
-                    for name in ["play", "cue", "sync_green", "flux", "fx_2", "fx_3", "fx_4"] {
+                    for name in [
+                        "play",
+                        "cue",
+                        "sync_green",
+                        "flux",
+                        "fx_select",
+                        "fx_2",
+                        "fx_3",
+                        "fx_4",
+                    ] {
                         let default = if name.starts_with("fx_") {
                             LedValue::Dim
                         } else {
@@ -402,7 +448,9 @@ impl Bridge {
                     }
                     return;
                 }
+                121 if self.looper_browse_press(deck, pressed) => return,
                 121 => {
+                    self.sides[deck].browse_touch_opened = false;
                     if pressed {
                         tracing::debug!(
                             target: "s8_browse",
@@ -507,8 +555,12 @@ impl Bridge {
                     && let Some(mode) = self.controller.pad_mode(cc, self.sides[deck].shift) =>
                 {
                     let active = self.ui.active_decks[deck];
+                    if mode == PadMode::Looper {
+                        self.select_looper(deck);
+                    }
                     self.decks[active].pad_mode = mode;
                     self.sides[deck].displayed_pads = None;
+                    self.looper.freeze_led[deck] = None;
                     if has_control {
                         update_pad_mode_leds(
                             &self.encdr,
@@ -517,10 +569,12 @@ impl Bridge {
                             self.decks[active].pad_mode,
                         );
                     }
-                    eprintln!("S8 pad mode selected: {name}");
+                    if mode != PadMode::Looper {
+                        eprintln!("S8 pad mode selected: {name}");
+                    }
                 }
                 cc @ 8..=15 => {
-                    if !pressed {
+                    if !pressed || self.looper_pad(deck, cc) {
                         return;
                     }
                     let active = self.ui.active_decks[deck];
@@ -600,6 +654,11 @@ impl Bridge {
                 "browse_encoder_right" => Some(1),
                 _ => None,
             };
+            if let Some(side) = side
+                && self.looper_browse_turn(usize::from(side), delta)
+            {
+                return;
+            }
             if let Some(side) = side {
                 let index = usize::from(side);
                 let (cc, steps) = match self.ui.deck_adjustment[index] {
@@ -626,6 +685,7 @@ impl Bridge {
                     None => {
                         self.ui.browser_screens[index] = true;
                         self.pending_folder_entry = None;
+                        self.sides[index].browse_touch_opened = false;
                         if self.sides[index].shift && self.ui.queue_jump_turn(index, delta) {
                             return;
                         }

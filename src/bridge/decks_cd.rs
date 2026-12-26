@@ -1,0 +1,175 @@
+//! Decks C/D details that the PERFORMER feed only partly sends: the track title (from the
+//! highlighted library row or djay's play history) and the beat grid (from djay's analysis).
+use super::*;
+use crate::{beatgrid, deck_history};
+use std::sync::mpsc;
+
+pub(super) struct DecksCdState {
+    /// PERFORMER feed: highlighted library row (title, artist).
+    highlighted_row: Option<(String, Option<String>)>,
+    /// Decks whose title came from the feed, and decks waiting to take one.
+    loaded_title: [bool; 4],
+    title_pending: [bool; 4],
+    /// Decks C/D whose title is still a guess: looked up in djay's play history until found.
+    history_needed: [bool; 4],
+    history_checked_at: [Option<Instant>; 4],
+    history_tx: mpsc::Sender<(usize, f64, deck_history::HistoryTrack)>,
+    history_rx: mpsc::Receiver<(usize, f64, deck_history::HistoryTrack)>,
+    grid_requests: mpsc::Sender<beatgrid::Request>,
+    grid_replies: mpsc::Receiver<(usize, std::sync::Arc<beatgrid::Grid>)>,
+    grid_requested: [Option<String>; 4],
+}
+
+impl Default for DecksCdState {
+    fn default() -> Self {
+        let (history_tx, history_rx) = mpsc::channel();
+        let (grid_requests, grid_replies) = beatgrid::spawn();
+        Self {
+            highlighted_row: None,
+            loaded_title: [false; 4],
+            title_pending: [false; 4],
+            history_needed: [false; 4],
+            history_checked_at: [None; 4],
+            history_tx,
+            history_rx,
+            grid_requests,
+            grid_replies,
+            grid_requested: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl Bridge {
+    /// A track was loaded on `deck`; `from_s8` when it came from the S8 browser.
+    pub(super) fn cd_track_loaded(&mut self, deck: usize, from_s8: bool) {
+        if deck < 2 {
+            return;
+        }
+        if from_s8 {
+            self.decks_cd.loaded_title[deck] = false;
+            self.decks_cd.history_needed[deck] = false;
+        } else {
+            // Loaded from djay itself: take the title from the PERFORMER feed.
+            self.decks_cd.loaded_title[deck] = true;
+            self.decks_cd.title_pending[deck] = true;
+        }
+    }
+
+    /// Decks C/D loaded from djay itself have no title from the S8 browser: fill the deck's
+    /// details from the PERFORMER feed instead.
+    pub(super) fn cd_performer_info(&mut self, deck: usize, update: &performer::Update) {
+        match update {
+            performer::Update::BrowseRow {
+                row: 3,
+                title,
+                artist,
+            } => {
+                self.decks_cd.highlighted_row = Some((title.clone(), artist.clone()));
+            }
+            performer::Update::DeckInfo {
+                title,
+                bpm,
+                key,
+                duration_ms,
+            } if deck >= 2 && !self.decks[deck].has_track_telemetry => {
+                let state = &mut self.decks_cd;
+                let info = &mut self.ui.decks[deck];
+                let duration = duration_ms.map(|ms| f64::from(ms) / 1000.0);
+                // A new length means a new track. Its title is taken once, here, so browsing
+                // afterwards does not rename the loaded track.
+                if duration.is_some()
+                    && duration
+                        .zip(info.duration)
+                        .is_none_or(|(new, old)| (new - old).abs() > 0.5)
+                {
+                    state.title_pending[deck] = true;
+                }
+                if duration.is_some() {
+                    info.duration = duration;
+                }
+                if state.title_pending[deck]
+                    && (state.loaded_title[deck] || info.title.is_none() || title.is_some())
+                {
+                    state.title_pending[deck] = false;
+                    let (row_title, row_artist) = state
+                        .highlighted_row
+                        .clone()
+                        .map_or((None, None), |(t, a)| (Some(t), a));
+                    info.artist = if title.is_some() { None } else { row_artist };
+                    info.title = title
+                        .clone()
+                        .or(row_title)
+                        .or_else(|| Some(format!("Deck {}", ["A", "B", "C", "D"][deck])));
+                    state.loaded_title[deck] = true;
+                    state.history_needed[deck] = true;
+                    state.history_checked_at[deck] = None;
+                }
+                if bpm.is_some() {
+                    info.bpm = *bpm;
+                }
+                if key.is_some() {
+                    info.key = key.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Beat grids and play-history titles for decks C/D.
+    pub(super) fn tick_decks_cd(&mut self) {
+        for deck in 2..4 {
+            let title = self.ui.decks[deck].title.clone();
+            if title != self.decks_cd.grid_requested[deck] {
+                self.decks_cd.grid_requested[deck] = title.clone();
+                self.ui.performer_grids[deck] = None;
+                if let Some(title) = title.filter(|title| !title.is_empty()) {
+                    let artist = self.ui.decks[deck].artist.clone();
+                    let _ = self.decks_cd.grid_requests.send(beatgrid::Request {
+                        deck,
+                        title,
+                        artist,
+                    });
+                }
+            }
+        }
+        while let Ok((deck, grid)) = self.decks_cd.grid_replies.try_recv() {
+            if self.decks_cd.grid_requested[deck].as_deref() == Some(grid.title.as_str()) {
+                self.ui.performer_grids[deck] = Some(grid);
+            }
+        }
+        // Name the track from djay's play history (written when it starts playing).
+        while let Ok((deck, duration, track)) = self.decks_cd.history_rx.try_recv() {
+            if self.decks_cd.history_needed[deck]
+                && self.ui.decks[deck]
+                    .duration
+                    .is_some_and(|d| (d - duration).abs() < 0.5)
+            {
+                eprintln!(
+                    "Deck {} track from djay history: {} – {}",
+                    ["A", "B", "C", "D"][deck],
+                    track.title,
+                    track.artist.as_deref().unwrap_or("")
+                );
+                self.ui.decks[deck].title = Some(track.title);
+                self.ui.decks[deck].artist = track.artist;
+                self.decks_cd.history_needed[deck] = false;
+            }
+        }
+        for deck in 2..4 {
+            let due = self.decks_cd.history_checked_at[deck]
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(3));
+            if self.decks_cd.history_needed[deck]
+                && due
+                && let Some(duration) = self.ui.decks[deck].duration
+            {
+                self.decks_cd.history_checked_at[deck] = Some(Instant::now());
+                let tx = self.decks_cd.history_tx.clone();
+                thread::spawn(move || {
+                    if let Some(track) = deck_history::lookup(deck, duration) {
+                        let _ = tx.send((deck, duration, track));
+                    }
+                });
+            }
+        }
+    }
+}

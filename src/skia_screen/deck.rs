@@ -36,6 +36,7 @@ pub(super) fn draw_deck(
     performer_palette: Option<&[[u8; 3]; 256]>,
     detail_seconds: f64,
     comment: Option<&str>,
+    grid: Option<&Grid>,
 ) {
     let accent = if index % 2 == 0 {
         Color::from_rgb(255, 157, 46)
@@ -60,7 +61,7 @@ pub(super) fn draw_deck(
         2.0
     };
     const STATS_LEFT: f32 = 348.0;
-    const STATS_RIGHT: f32 = SCREEN_W - 2.0;
+    const STATS_RIGHT: f32 = SCREEN_W - 12.0;
     let title = d.title.as_deref().unwrap_or("Waiting for track");
     let artist = d
         .artist
@@ -101,11 +102,12 @@ pub(super) fn draw_deck(
     let track_duration = d
         .duration
         .filter(|duration| duration.is_finite() && *duration > 0.0);
-    let performer_playhead = if d.waveform_chunks.is_empty() && d.title.is_some() {
-        performer.playhead_ms.map(|ms| f64::from(ms) / 1000.0)
-    } else {
-        None
-    };
+    let performer_playhead =
+        if d.waveform_chunks.is_empty() && (d.title.is_some() || performer.playhead_ms.is_some()) {
+            performer.playhead_ms.map(|ms| f64::from(ms) / 1000.0)
+        } else {
+            None
+        };
     let elapsed_seconds = performer_playhead.or_else(|| {
         d.position
             .zip(track_duration)
@@ -124,23 +126,56 @@ pub(super) fn draw_deck(
     let percent = displayed_bpm_percent(d, performer)
         .map(|percent| format!("{percent:+.2}%"))
         .unwrap_or_else(|| "—".into());
+    // Last 30 seconds: remaining time in red, blinking, like djay.
+    let remaining = elapsed_seconds.zip(track_duration).map(|(e, d)| d - e);
+    let ending = remaining.is_some_and(|r| (0.0..=30.0).contains(&r));
+    let blink_on = blink_phase();
+    let time = match remaining {
+        Some(r) if ending => format!("-{}", format_time(r.max(0.0))),
+        _ => format!("{elapsed} / {duration}"),
+    };
+    let key = d.key.as_deref();
     let rows = [
-        format!("{elapsed} / {duration}"),
-        d.key.as_deref().map(open_key).unwrap_or_else(|| "—".into()),
+        time,
+        key.map(open_key).unwrap_or_else(|| "—".into()),
         bpm,
         percent,
     ];
-    const STATS_SIZE: f32 = 15.0;
+    // Four rows filling the header down to the overview waveform.
+    const STATS_SIZE: f32 = 18.0;
     let stats_font = font(STATS_SIZE);
     for (index, value) in rows.iter().enumerate() {
-        let y = 19.0 + index as f32 * 18.0;
+        let y = 22.0 + index as f32 * 20.5;
         let width = stats_font.measure_str(value, None).0;
-        canvas.draw_str(
-            value,
-            (STATS_RIGHT - width, y),
-            &stats_font,
-            &paint(Color::WHITE),
-        );
+        let x = STATS_RIGHT - width;
+        let mut color = Color::WHITE;
+        match index {
+            0 if ending => {
+                color = if blink_on {
+                    Color::from_rgb(255, 60, 60)
+                } else {
+                    Color::from_rgb(110, 30, 30)
+                };
+            }
+            // Key and BPM in rounded tags; the key tag takes the key's colour.
+            1 | 2 if value != "—" => {
+                let tag = if index == 1 {
+                    key.and_then(key_color)
+                        .unwrap_or(Color::from_rgb(70, 80, 88))
+                } else {
+                    Color::from_rgb(52, 60, 68)
+                };
+                let rect = Rect::from_xywh(x - 7.0, y - 15.0, width + 14.0, 19.0);
+                let mut p = paint(tag);
+                p.set_anti_alias(true);
+                canvas.draw_rrect(RRect::new_rect_xy(rect, 9.5, 9.5), &p);
+                if index == 1 && is_light(tag) {
+                    color = Color::from_rgb(15, 20, 24);
+                }
+            }
+            _ => {}
+        }
+        canvas.draw_str(value, (x, y), &stats_font, &paint(color));
     }
 
     fill(
@@ -163,12 +198,32 @@ pub(super) fn draw_deck(
     if d.overview_waveform.is_none() && d.title.is_some() {
         draw_performer_overview(canvas, performer, performer_palette, d.duration, accent);
     }
+    if ending && !blink_on {
+        // Last 30 seconds: the whole overview blinks.
+        fill(
+            canvas,
+            0.0,
+            OVERVIEW_TOP,
+            SCREEN_W,
+            OVERVIEW_HEIGHT,
+            Color::from_argb(110, 255, 40, 40),
+        );
+    }
     if let Some(position) = performer_playhead
         .zip(track_duration)
         .map(|(elapsed, duration)| elapsed / duration)
         .or(d.position)
     {
         let px = position.clamp(0.0, 1.0) as f32 * SCREEN_W;
+        // The part already played is darker, like djay.
+        fill(
+            canvas,
+            0.0,
+            OVERVIEW_TOP,
+            px,
+            OVERVIEW_HEIGHT,
+            Color::from_argb(150, 0, 0, 0),
+        );
         let mut p = paint(Color::from_rgb(255, 69, 69));
         p.set_stroke_width(2.0);
         canvas.draw_line((px, OVERVIEW_TOP), (px, OVERVIEW_TOP + OVERVIEW_HEIGHT), &p);
@@ -195,6 +250,18 @@ pub(super) fn draw_deck(
                 true,
             );
         }
+        // Decks C/D: hot cues from the PERFORMER feed on the overview too.
+        for &(ms, argb) in performer.cues.iter().flatten() {
+            let x = (f64::from(ms) / 1000.0 / duration).clamp(0.0, 1.0) as f32 * SCREEN_W;
+            let color = Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
+            triangle(
+                canvas,
+                x.clamp(5.0, SCREEN_W - 5.0),
+                OVERVIEW_TOP + 8.0,
+                color,
+                true,
+            );
+        }
     }
 
     fill(
@@ -205,7 +272,9 @@ pub(super) fn draw_deck(
         DETAIL_HEIGHT,
         Color::from_rgb(8, 11, 14),
     );
-    let elapsed = if d.waveform_chunks.is_empty() && d.title.is_some() {
+    let performer_detail =
+        d.waveform_chunks.is_empty() && (d.title.is_some() || performer.playhead_ms.is_some());
+    let elapsed = if performer_detail {
         let elapsed = elapsed_seconds
             .or_else(|| performer.initial_detail_ms.map(|ms| f64::from(ms) / 1000.0))
             .unwrap_or(0.0);
@@ -224,7 +293,7 @@ pub(super) fn draw_deck(
         elapsed_seconds.unwrap_or(0.0)
     };
     let detail_x =
-        |seconds: f64| SCREEN_W / 2.0 + ((seconds - elapsed) / detail_seconds) as f32 * SCREEN_W;
+        |seconds: f64| PLAYHEAD_X + ((seconds - elapsed) / detail_seconds) as f32 * SCREEN_W;
     if d.duration.is_some() {
         let has_engaged_region = d.loop_regions.values().any(|&(_, _, status)| status == 2);
         for &(start, end, status) in d.loop_regions.values() {
@@ -253,9 +322,61 @@ pub(super) fn draw_deck(
             }
         }
     }
+    // Decks C/D: the PERFORMER feed reports the engaged loop in milliseconds.
+    if performer_detail && let Some((start_ms, end_ms)) = performer.loop_ms {
+        let x = |ms: i32| detail_x(f64::from(ms) / 1000.0).clamp(0.0, SCREEN_W);
+        let (left, right) = (x(start_ms), x(end_ms));
+        if right > left {
+            fill(
+                canvas,
+                left,
+                DETAIL_TOP,
+                right - left,
+                DETAIL_HEIGHT,
+                Color::from_argb(72, 61, 225, 157),
+            );
+        }
+    }
+    // Decks C/D: beat lines from djay's analysis, styled like the A/B grid (bars in yellow).
+    // Prefer the grid djay sends live for the loaded track; fall back to its analysis file.
+    let grid = performer.grid.as_deref().or(grid);
+    if performer_detail && let Some(grid) = grid {
+        let from = (elapsed - detail_seconds * PLAYHEAD_FRACTION) as f32;
+        let to = (elapsed + detail_seconds * (1.0 - PLAYHEAD_FRACTION)) as f32;
+        let first = grid.beats.partition_point(|&time| time < from);
+        for (index, &time) in grid.beats.iter().enumerate().skip(first) {
+            if time > to {
+                break;
+            }
+            let x = detail_x(f64::from(time));
+            let bar = grid.is_bar(index);
+            let mut p = paint(if bar {
+                Color::from_rgb(255, 224, 77)
+            } else {
+                Color::from_argb(110, 69, 255, 255)
+            });
+            p.set_stroke_width(if bar { 1.5 } else { 0.75 });
+            canvas.draw_line((x, DETAIL_TOP + 1.0), (x, DETAIL_BOTTOM - 1.0), &p);
+        }
+    }
     let mut playhead = paint(Color::from_rgb(255, 69, 69));
     playhead.set_stroke_width(2.0);
-    canvas.draw_line((240.0, DETAIL_TOP), (240.0, DETAIL_BOTTOM), &playhead);
+    canvas.draw_line(
+        (PLAYHEAD_X, DETAIL_TOP),
+        (PLAYHEAD_X, DETAIL_BOTTOM),
+        &playhead,
+    );
+    // Decks C/D: hot cues from the PERFORMER feed, drawn like the A/B cue markers.
+    if performer_detail {
+        for &(ms, argb) in performer.cues.iter().flatten() {
+            let x = detail_x(f64::from(ms) / 1000.0);
+            if (0.0..=SCREEN_W).contains(&x) {
+                let color = Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
+                triangle(canvas, x, DETAIL_TOP + 7.0, color, true);
+                triangle(canvas, x, DETAIL_BOTTOM - 7.0, color, false);
+            }
+        }
+    }
     if d.duration.is_some() {
         for (&id, &pos) in &d.cue_positions {
             let seconds = cue_seconds(d, pos).unwrap_or(pos);
@@ -263,6 +384,9 @@ pub(super) fn draw_deck(
             if (0.0..=SCREEN_W).contains(&cx) {
                 triangle(canvas, cx, DETAIL_TOP + 7.0, cue_color(d, id), true);
                 triangle(canvas, cx, DETAIL_BOTTOM - 7.0, cue_color(d, id), false);
+            }
+            if let Some(name) = d.cue_names.get(&id) {
+                draw_cue_name(canvas, cx, name, cue_color(d, id));
             }
         }
         if let Some(seconds) = d.temp_cue_position.and_then(|pos| cue_seconds(d, pos)) {

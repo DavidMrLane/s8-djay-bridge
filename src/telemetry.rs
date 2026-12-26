@@ -249,6 +249,8 @@ pub struct DeckUpdate {
     pub cue_position: Option<f64>,
     pub temp_cue_position: Option<f64>,
     pub cue_color: Option<u32>,
+    /// Cue name, e.g. djay's phrase names ("Intro", "Drop", "Breakdown").
+    pub cue_name: Option<String>,
     pub loop_region: Option<(f64, f64, u64)>,
     pub loop_regions: BTreeMap<u32, (f64, f64, u64)>,
     pub loop_change: Option<(u32, bool)>,
@@ -257,6 +259,7 @@ pub struct DeckUpdate {
     pub cues: Vec<u32>,
     pub cue_positions: BTreeMap<u32, f64>,
     pub cue_colors: BTreeMap<u32, u32>,
+    pub cue_names: BTreeMap<u32, String>,
     pub loops: Vec<u32>,
 }
 
@@ -450,6 +453,9 @@ pub fn decode(frame: &[u8]) -> Option<Decoded> {
         return None;
     };
     let body = fields(body_bytes)?;
+    if *family != 90 && tracing::enabled!(target: "s8_sysone_all", tracing::Level::TRACE) {
+        tracing::trace!(target: "s8_sysone_all", family, fields = %summarize(&body), "SYSTEM ONE message");
+    }
     if *family == 1 {
         return Some(Decoded::Identification);
     }
@@ -560,6 +566,7 @@ pub fn decode(frame: &[u8]) -> Option<Decoded> {
                 None => Some(0.0),
             };
             update.cue_color = get(5).and_then(as_uint).map(|v| v as u32);
+            update.cue_name = get(4).and_then(as_text);
         }
         65 => update.cue_change = Some((get(2).and_then(as_uint).unwrap_or(0) as u32, false)),
         66 => {
@@ -585,9 +592,33 @@ pub fn decode(frame: &[u8]) -> Option<Decoded> {
         }
         70 => update.title = get(2).and_then(as_text),
         71 => update.artist = get(2).and_then(as_text),
-        _ => return Some(Decoded::Other),
+        _ => {
+            // Message families the bridge does not use yet, for decoding more of the feed.
+            if tracing::enabled!(target: "s8_sysone_unknown", tracing::Level::TRACE) {
+                tracing::trace!(target: "s8_sysone_unknown", family, fields = %summarize(&body), "SYSTEM ONE unused message");
+            }
+            return Some(Decoded::Other);
+        }
     }
     Some(Decoded::Deck(update))
+}
+
+/// One line per message for trace logs: field numbers with text, numbers, or the first bytes.
+fn summarize(body: &[(u64, Value)]) -> String {
+    body.iter()
+        .map(|(number, value)| match value {
+            Value::Bytes(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) if !text.is_empty() && text.chars().all(|c| !c.is_control()) => {
+                    format!("{number}=\"{text}\"")
+                }
+                _ => format!("{number}=bytes{:?}", &bytes[..bytes.len().min(48)]),
+            },
+            Value::Varint(n) => format!("{number}={n}"),
+            Value::Fixed64(n) => format!("{number}=f64:{}", f64::from_bits(*n)),
+            Value::Fixed32(n) => format!("{number}=f32:{}", f32::from_bits(*n)),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn as_bytes(value: &Value) -> Option<Vec<u8>> {

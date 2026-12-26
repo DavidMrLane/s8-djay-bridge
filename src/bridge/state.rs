@@ -20,6 +20,10 @@ pub(super) struct SideState {
     pub(super) sort_leds: Option<bool>,
     pub(super) preview_scrub: f32,
     pub(super) preview_scrub_sent_at: Option<Instant>,
+    /// Touching Browse shows the library, like Traktor. A browser opened only by touch closes
+    /// a few seconds after the knob is let go, unless it was turned or pressed.
+    pub(super) browse_touch_opened: bool,
+    pub(super) browse_touch_released: Option<Instant>,
 }
 #[derive(Default)]
 pub(super) struct DeckState {

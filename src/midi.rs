@@ -36,6 +36,10 @@ pub enum Feedback {
         deck: u8,
         value: u8,
     },
+    /// djay Looper track volume feedback: track 0–7, value 0–1.
+    LooperVolume { track: usize, value: f32 },
+    /// djay Looper loop state: track 0–7, sample 0–5.
+    LooperSample { track: usize, sample: usize, playing: bool },
 }
 
 fn cue_seconds_for_log(deck: &DeckUpdate, position: f64) -> Option<f64> {
@@ -113,6 +117,17 @@ pub fn run_ports(
                     && matches!(header.first(), Some(2 | 3))
                 {
                     tracing::trace!(target: "s8_performer", kind, ?header, port = name, "PERFORMER deck packet");
+                }
+                // Full payloads of the rarer PERFORMER packets, for decoding C/D details.
+                if tracing::enabled!(target: "s8_performer_full", tracing::Level::TRACE)
+                    && bytes.starts_with(&[0xf0, 0, 0, 0x17, 0, 0, 5])
+                    && let (Some(&kind), Some(payload)) =
+                        (bytes.get(7), bytes.get(12..bytes.len().saturating_sub(1)))
+                    && !matches!(kind, 5 | 7 | 9)
+                    && let Some(body) = telemetry::unpack_7bit(payload)
+                    && matches!(body.first(), Some(2 | 3))
+                {
+                    tracing::trace!(target: "s8_performer_full", kind, len = body.len(), ?body, port = name, "PERFORMER full packet");
                 }
                 if let Some((deck, update)) = crate::performer::decode(bytes) {
                     let _ = sink.send(Feedback::Performer { deck, update });
@@ -251,11 +266,15 @@ pub fn run_ports(
                                         if let Some(color) = update.cue_color {
                                             deck.cue_colors.insert(cue, color);
                                         }
+                                        if let Some(name) = update.cue_name.clone() {
+                                            deck.cue_names.insert(cue, name);
+                                        }
                                     }
                                     if !present {
                                         deck.cues.retain(|value| *value != cue);
                                         deck.cue_positions.remove(&cue);
                                         deck.cue_colors.remove(&cue);
+                                        deck.cue_names.remove(&cue);
                                     }
                                 }
                                 if update.temp_cue_position.is_some() {
@@ -389,6 +408,16 @@ fn decode_feedback(bytes: &[u8]) -> Option<Feedback> {
             channel: usize::from(cc - 16),
             enabled: value != 0,
         });
+    }
+    if matches!(status, 0x80 | 0x90 | 0xB0) && channel == 4 && cc < 48 {
+        return Some(Feedback::LooperSample {
+            track: usize::from(cc / 6),
+            sample: usize::from(cc % 6),
+            playing: status != 0x80 && value != 0,
+        });
+    }
+    if status == 0xB0 && channel == 4 && (48..56).contains(&cc) {
+        return Some(Feedback::LooperVolume { track: usize::from(cc - 48), value: f32::from(value) / 127.0 });
     }
     if deck >= 4 {
         return None;
