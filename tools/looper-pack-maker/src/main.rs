@@ -76,6 +76,8 @@ struct App {
     author: String,
     bpm: f64,
     image: Option<PathBuf>,
+    /// Picture shown for the pack: the chosen image, else the target pack's own.
+    cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
     tracks: Vec<Track>,
     tray: Vec<Loop>,
     selected: Option<Place>,
@@ -112,6 +114,7 @@ impl App {
             author: "Custom".into(),
             bpm: 124.0,
             image: None,
+            cover: None,
             tracks: empty_tracks(),
             tray: Vec::new(),
             selected: None,
@@ -432,6 +435,27 @@ impl App {
         }
     }
 
+    /// Loads the picture for the chosen image or the target pack when either changes.
+    fn update_cover(&mut self, ctx: &egui::Context) {
+        let wanted = self.image.clone().or_else(|| {
+            let id = self.target.as_ref()?;
+            self.packs.iter().find(|p| &p.id == id).map(|p| p.dir.join("image.jpg"))
+        });
+        if self.cover.as_ref().map(|(path, _)| path) == wanted.as_ref() {
+            return;
+        }
+        // A picture that can't be read is remembered as missing, so it isn't retried every frame.
+        self.cover = wanted.map(|path| {
+            let texture = image::open(&path).ok().map(|picture| {
+                let picture = picture.thumbnail(144, 144).to_rgba8();
+                let size = [picture.width() as usize, picture.height() as usize];
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
+                ctx.load_texture("pack-cover", pixels, egui::TextureOptions::LINEAR)
+            });
+            (path, texture)
+        });
+    }
+
     fn refresh_packs(&mut self) {
         self.catalog = pack::read_catalog();
         match pack::list_installed() {
@@ -662,95 +686,109 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("pack").show(ctx, |ui| {
             ui.add_space(8.0);
+            self.update_cover(ctx);
             ui.horizontal(|ui| {
-                ui.label("Name");
-                ui.add_sized([170.0, 24.0], egui::TextEdit::singleline(&mut self.name).hint_text("My pack"));
-                ui.add_space(12.0);
-                ui.label("Target pack");
-                let targets: Vec<(String, String, f64)> =
-                    self.packs.iter().filter(|p| !p.own).map(|p| (p.id.clone(), p.name.clone(), p.bpm)).collect();
-                let current = self
-                    .target
-                    .as_ref()
-                    .and_then(|id| targets.iter().find(|t| &t.0 == id))
-                    .map(|t| t.1.clone())
-                    .unwrap_or_else(|| "Choose…".into());
-                egui::ComboBox::from_id_salt("target").width(170.0).selected_text(current).show_ui(ui, |ui| {
-                    for (id, name, bpm) in &targets {
-                        let modified = self.packs.iter().any(|p| &p.id == id && p.modified);
-                        let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
-                        if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
-                            self.target = Some(id.clone());
-                            self.bpm = *bpm;
+                // The pack's picture, as djay will show it, spanning both rows.
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
+                if let Some((_, Some(texture))) = &self.cover {
+                    ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                } else {
+                    ui.painter().rect_filled(rect, 4.0, Color32::from_gray(40));
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "No image", FontId::proportional(11.0), Color32::from_gray(110));
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add_sized([170.0, 24.0], egui::TextEdit::singleline(&mut self.name).hint_text("My pack"));
+                        ui.add_space(12.0);
+                        ui.label("Target pack");
+                        let targets: Vec<(String, String, f64)> =
+                            self.packs.iter().filter(|p| !p.own).map(|p| (p.id.clone(), p.name.clone(), p.bpm)).collect();
+                        let current = self
+                            .target
+                            .as_ref()
+                            .and_then(|id| targets.iter().find(|t| &t.0 == id))
+                            .map(|t| t.1.clone())
+                            .unwrap_or_else(|| "Choose…".into());
+                        egui::ComboBox::from_id_salt("target").width(170.0).selected_text(current).show_ui(ui, |ui| {
+                            for (id, name, bpm) in &targets {
+                                let modified = self.packs.iter().any(|p| &p.id == id && p.modified);
+                                let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
+                                if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
+                                    self.target = Some(id.clone());
+                                    self.bpm = *bpm;
+                                }
+                            }
+                            // The rest of djay's catalogue: shown so you know what exists. djay only plays
+                            // packs it has installed, so these have to be downloaded in djay first.
+                            let missing: Vec<&pack::CatalogPack> =
+                                self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
+                            if !missing.is_empty() {
+                                ui.separator();
+                                ui.label(egui::RichText::new("Not downloaded · download them in djay to use them").small().weak());
+                                for c in missing {
+                                    let access = if c.is_free() { "free" } else { "subscription" };
+                                    ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
+                                }
+                            }
+                        });
+                        if !self.catalog.is_empty() {
+                            let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
+                            ui.label(egui::RichText::new(format!("{installed} of {} downloaded", self.catalog.len())).small().weak());
                         }
-                    }
-                    // The rest of djay's catalogue: shown so you know what exists. djay only plays
-                    // packs it has installed, so these have to be downloaded in djay first.
-                    let missing: Vec<&pack::CatalogPack> =
-                        self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
-                    if !missing.is_empty() {
-                        ui.separator();
-                        ui.label(egui::RichText::new("Not downloaded · download them in djay to use them").small().weak());
-                        for c in missing {
-                            let access = if c.is_free() { "free" } else { "subscription" };
-                            ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
+                        if ui.add_enabled_ui(self.target.is_some(), |ui| ui.add_sized([90.0, 24.0], egui::Button::new("Listen…"))).inner.clicked()
+                            && let Some(id) = self.target.clone()
+                        {
+                            self.view_pack(&id);
                         }
-                    }
+                        ui.add_space(12.0);
+                        ui.label(format!("BPM {}", self.bpm.round()));
+                        ui.add_space(12.0);
+                        ui.label("Author");
+                        ui.add_sized([110.0, 24.0], egui::TextEdit::singleline(&mut self.author));
+                        ui.add_space(12.0);
+                        if ui.add_sized([110.0, 24.0], egui::Button::new("Image…")).clicked()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png"]).pick_file()
+                        {
+                            self.image = Some(path);
+                        }
+                        let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+                        ui.label(image.unwrap_or_else(|| "(no image: keeps the pack's own)".into()));
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let button = |ui: &mut egui::Ui, text: &str| ui.add_sized([150.0, 28.0], egui::Button::new(text)).clicked();
+                        if button(ui, "Add loops…")
+                            && let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
+                        {
+                            self.import(paths);
+                        }
+                        if button(ui, "Sort by name") {
+                            self.reorder();
+                        }
+                        if button(ui, "Clear") {
+                            self.stop();
+                            self.tracks = empty_tracks();
+                            self.tray.clear();
+                            self.selected = None;
+                            self.manual = false;
+                        }
+                        ui.add_space(24.0);
+                        if ui.add_enabled_ui(!self.busy, |ui| button(ui, "Install into pack")).inner {
+                            self.install();
+                        }
+                        if button(ui, "Open pack (.zip)…")
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Pack", &["zip"]).pick_file()
+                        {
+                            self.open_pack(&path);
+                        }
+                        if button(ui, "My packs") {
+                            self.packs_open = true;
+                            self.refresh_packs();
+                        }
+                    });
                 });
-                if !self.catalog.is_empty() {
-                    let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
-                    ui.label(egui::RichText::new(format!("{installed} of {} downloaded", self.catalog.len())).small().weak());
-                }
-                if ui.add_enabled_ui(self.target.is_some(), |ui| ui.add_sized([90.0, 24.0], egui::Button::new("Listen…"))).inner.clicked()
-                    && let Some(id) = self.target.clone()
-                {
-                    self.view_pack(&id);
-                }
-                ui.add_space(12.0);
-                ui.label(format!("BPM {}", self.bpm.round()));
-                ui.add_space(12.0);
-                ui.label("Author");
-                ui.add_sized([110.0, 24.0], egui::TextEdit::singleline(&mut self.author));
-                ui.add_space(12.0);
-                if ui.add_sized([110.0, 24.0], egui::Button::new("Image…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png"]).pick_file()
-                {
-                    self.image = Some(path);
-                }
-                let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-                ui.label(image.unwrap_or_else(|| "(no image: keeps the pack's own)".into()));
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let button = |ui: &mut egui::Ui, text: &str| ui.add_sized([150.0, 28.0], egui::Button::new(text)).clicked();
-                if button(ui, "Add loops…")
-                    && let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
-                {
-                    self.import(paths);
-                }
-                if button(ui, "Sort by name") {
-                    self.reorder();
-                }
-                if button(ui, "Clear") {
-                    self.stop();
-                    self.tracks = empty_tracks();
-                    self.tray.clear();
-                    self.selected = None;
-                    self.manual = false;
-                }
-                ui.add_space(24.0);
-                if ui.add_enabled_ui(!self.busy, |ui| button(ui, "Install into pack")).inner {
-                    self.install();
-                }
-                if button(ui, "Open pack (.zip)…")
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Pack", &["zip"]).pick_file()
-                {
-                    self.open_pack(&path);
-                }
-                if button(ui, "My packs") {
-                    self.packs_open = true;
-                    self.refresh_packs();
-                }
             });
             ui.add_space(8.0);
         });
