@@ -33,8 +33,8 @@ const LOOPER_TRACK_COLORS: [(u8, u8, u8); 8] = [
 const LOOPER_PAGES: u8 = 3;
 
 /// One side's Looper view: for each of the side's four tracks, a volume bar on the left and
-/// the track's six loops on the right (loop 1 at the top, the playing loop solid). A white band
-/// behind the columns marks the two rows the pads control on this page.
+/// the track's six loops on the right (loop 1 at the top, the playing loop solid). A white frame
+/// marks the two loops of each column the pads control on this page.
 pub(super) fn draw_looper(
     canvas: &Canvas,
     side: usize,
@@ -101,15 +101,6 @@ pub(super) fn draw_looper(
     let cell = (BOTTOM - TOP - 5.0 * CELL_GAP) / 6.0;
     let cell_font = font(13.0);
     let label_font = font(14.0);
-    // White band behind the two rows the pads control on this page.
-    let band_y = TOP + f32::from(2 * page) * (cell + CELL_GAP);
-    let band = Rect::from_xywh(
-        4.0,
-        band_y - 2.0,
-        SCREEN_W - 8.0,
-        2.0 * cell + CELL_GAP + 4.0,
-    );
-    canvas.draw_round_rect(band, 4.0, 4.0, &paint(Color::from_argb(90, 255, 255, 255)));
     for slot in 0..4 {
         let track = 4 * side + slot;
         let (r, g, b) = LOOPER_TRACK_COLORS[track];
@@ -169,6 +160,14 @@ pub(super) fn draw_looper(
             outline.set_style(PaintStyle::Stroke);
             outline.set_stroke_width(1.0);
             canvas.draw_round_rect(rect, 3.0, 3.0, &outline);
+            // A white frame around each column's two loops the pads control on this page.
+            if row == 2 * page {
+                let frame = Rect::from_xywh(x - 3.0, y - 2.0, column + 6.0, 2.0 * cell + CELL_GAP + 4.0);
+                let mut edge = paint(Color::WHITE);
+                edge.set_style(PaintStyle::Stroke);
+                edge.set_stroke_width(2.0);
+                canvas.draw_round_rect(frame, 5.0, 5.0, &edge);
+            }
             let cell_label = pack
                 .and_then(|pack| pack.loop_name(track, usize::from(row)))
                 .map_or_else(|| format!("{}", row + 1), str::to_string);
