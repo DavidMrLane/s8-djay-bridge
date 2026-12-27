@@ -41,7 +41,8 @@ La telemetría SYSTEM ONE de djay solo cubre los decks A y B. Para los decks C y
 - el loop activo;
 - los hot cues con sus colores;
 - el beat grid, desde los análisis de djay (`beatgrid.rs`);
-- el título y el artista, desde el historial de djay (`deck_history.rs`), porque ese canal no los envía.
+- el título y el artista, desde el historial de djay (`deck_history.rs`), porque ese canal no los envía;
+- la carátula de los tracks cargados desde djay, leída de la imagen que trae el archivo de audio (ID3 de MP3/AIFF/WAV, M4A, FLAC) cuando ya se sabe el título (`cover_art.rs`).
 
 ---
 
@@ -146,11 +147,11 @@ Panel para no usar la Terminal:
 | `src/controller.rs` | `PadMode::Looper` (S8: Freeze; Shift + Freeze sigue siendo el Slicer) |
 | `src/performer.rs` | decks C/D: loop, hot cues, beat grid, datos de la canción, filas del navegador, tiles de 1000 ms de djay 6 |
 | `src/midi.rs`, `src/telemetry.rs` | feedback del Looper, nombres de cues |
-| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs` | nuevos: grids de los análisis de djay, packs del Looper, historial |
+| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs`, `src/cover_art.rs` | nuevos: grids de los análisis de djay, packs del Looper, historial, carátula embebida |
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controles y +56 salidas para el Looper de djay (canal MIDI 5); no se quitó nada |
 | `tools/looper-pack-maker/`, `tools/s8-panel/` | apps nuevas |
 
-Pasan las 76 pruebas automáticas, incluidas las nuevas del Looper.
+Pasan las 80 pruebas automáticas, incluidas las nuevas del Looper y de la carátula.
 
 ### Cómo se generaron las capturas
 

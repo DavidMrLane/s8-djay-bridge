@@ -1,5 +1,6 @@
 mod beatgrid;
 mod controller;
+mod cover_art;
 mod deck_history;
 mod looper_pack;
 mod mapping;

@@ -41,7 +41,8 @@ SYSTEM ONE telemetry only covers decks A and B. For decks C and D, the bridge no
 - the engaged loop;
 - hot cues with their colours;
 - the beat grid, from djay's analysis files (`beatgrid.rs`);
-- title and artist, from djay's play history (`deck_history.rs`), because that feed sends no title.
+- title and artist, from djay's play history (`deck_history.rs`), because that feed sends no title;
+- cover art for tracks loaded in djay itself, read from the picture embedded in the audio file (MP3/AIFF/WAV ID3, M4A, FLAC) once the title is known (`cover_art.rs`).
 
 ---
 
@@ -148,11 +149,11 @@ A small control panel so the Terminal isn't needed (UI in Spanish):
 | `src/controller.rs` | `PadMode::Looper` (S8: Freeze; Shift + Freeze keeps the Slicer) |
 | `src/performer.rs` | decks C/D: loop, hot cues, beat grid, track info, browse rows, djay 6's 1000 ms tiles |
 | `src/midi.rs`, `src/telemetry.rs` | Looper feedback, cue names |
-| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs` | new: djay analysis grids, Looper packs, play history |
+| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs`, `src/cover_art.rs` | new: djay analysis grids, Looper packs, play history, embedded cover art |
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controls and +56 outputs for djay's Looper (MIDI channel 5); nothing removed |
 | `tools/looper-pack-maker/`, `tools/s8-panel/` | new companion apps |
 
-All 76 tests pass, including new Looper tests.
+All 80 tests pass, including new Looper and cover-art tests.
 
 ### How the screen images were made
 

@@ -201,6 +201,11 @@ impl ScreenState {
         self.row_covers.clear();
     }
 
+    /// Sets a deck's cover from an encoded picture (JPEG/PNG), e.g. one embedded in the file.
+    pub fn set_deck_cover(&mut self, index: usize, bytes: &[u8]) {
+        self.deck_covers[index] = Image::from_encoded(Data::new_copy(bytes));
+    }
+
     pub fn browser_cover(&self, row: u32) -> Option<Image> {
         self.row_covers.get(&row).cloned()
     }

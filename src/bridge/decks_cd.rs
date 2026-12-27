@@ -1,7 +1,7 @@
 //! Decks C/D details that the PERFORMER feed only partly sends: the track title (from the
 //! highlighted library row or djay's play history) and the beat grid (from djay's analysis).
 use super::*;
-use crate::{beatgrid, deck_history};
+use crate::{beatgrid, cover_art, deck_history};
 use std::sync::mpsc;
 
 pub(super) struct DecksCdState {
@@ -18,12 +18,17 @@ pub(super) struct DecksCdState {
     grid_requests: mpsc::Sender<beatgrid::Request>,
     grid_replies: mpsc::Receiver<(usize, std::sync::Arc<beatgrid::Grid>)>,
     grid_requested: [Option<String>; 4],
+    cover_requests: mpsc::Sender<cover_art::Request>,
+    cover_replies: mpsc::Receiver<(usize, String, Vec<u8>)>,
+    /// Title whose embedded cover was last asked for, per deck.
+    cover_requested: [Option<String>; 4],
 }
 
 impl Default for DecksCdState {
     fn default() -> Self {
         let (history_tx, history_rx) = mpsc::channel();
         let (grid_requests, grid_replies) = beatgrid::spawn();
+        let (cover_requests, cover_replies) = cover_art::spawn();
         Self {
             highlighted_row: None,
             loaded_title: [false; 4],
@@ -35,6 +40,9 @@ impl Default for DecksCdState {
             grid_requests,
             grid_replies,
             grid_requested: std::array::from_fn(|_| None),
+            cover_requests,
+            cover_replies,
+            cover_requested: std::array::from_fn(|_| None),
         }
     }
 }
@@ -49,8 +57,11 @@ impl Bridge {
             self.decks_cd.loaded_title[deck] = false;
             self.decks_cd.history_needed[deck] = false;
         } else {
-            // Loaded from djay itself: take the title from the PERFORMER feed.
+            // Loaded from djay itself: take the title from the PERFORMER feed, and drop the
+            // cover of the track loaded before from the S8 browser.
             self.decks_cd.loaded_title[deck] = true;
+            self.decks_cd.cover_requested[deck] = None;
+            self.ui.deck_covers[deck] = None;
             self.decks_cd.title_pending[deck] = true;
         }
     }
@@ -135,6 +146,37 @@ impl Bridge {
         while let Ok((deck, grid)) = self.decks_cd.grid_replies.try_recv() {
             if self.decks_cd.grid_requested[deck].as_deref() == Some(grid.title.as_str()) {
                 self.ui.performer_grids[deck] = Some(grid);
+            }
+        }
+        // Cover art for decks C/D without one (loaded in djay, or the bridge restarted): read
+        // the picture embedded in the track's audio file.
+        for deck in 2..4 {
+            let title = self.ui.decks[deck].title.clone();
+            let placeholder = title
+                .as_deref()
+                .is_some_and(|t| t == format!("Deck {}", ["A", "B", "C", "D"][deck]));
+            if title != self.decks_cd.cover_requested[deck]
+                && !placeholder
+                && self.ui.deck_covers[deck].is_none()
+                && !self.decks[deck].has_track_telemetry
+            {
+                self.decks_cd.cover_requested[deck] = title.clone();
+                if let Some(title) = title.filter(|title| !title.is_empty()) {
+                    let artist = self.ui.decks[deck].artist.clone();
+                    let _ = self.decks_cd.cover_requests.send(cover_art::Request {
+                        deck,
+                        title,
+                        artist,
+                    });
+                }
+            }
+        }
+        while let Ok((deck, title, picture)) = self.decks_cd.cover_replies.try_recv() {
+            if self.ui.decks[deck].title.as_deref() == Some(title.as_str())
+                && self.ui.deck_covers[deck].is_none()
+                && !self.decks[deck].has_track_telemetry
+            {
+                self.ui.set_deck_cover(deck, &picture);
             }
         }
         // Name the track from djay's play history (written when it starts playing).
