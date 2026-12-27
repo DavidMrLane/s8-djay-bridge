@@ -180,8 +180,7 @@ the S8 waits for djay to send their contents.
 
 ## Companion apps
 
-- **[Looper Pack Maker](tools/looper-pack-maker)** replaces the loops of an installed djay Looper pack with your own, flags loops that don't match the pack's tempo, and keeps a backup of the original. Build it with `tools/looper-pack-maker/make-app.sh`.
-- **[S8 Panel](tools/s8-panel)** is a small window with buttons for starting djay and the bridge, rebuilding, and running the `.command` scripts in the project folder. Build it with `tools/s8-panel/make-app.sh`.
+- **[Looper Pack Maker](tools/looper-pack-maker)** replaces the loops of an installed djay Looper pack with your own, stretches them to the pack's tempo, renames them in djay's library so djay shows your names, and keeps a backup of the original pack and library. Build it with `tools/looper-pack-maker/make-app.sh`.
 
 ## Acknowledgements
 
