@@ -17,7 +17,6 @@ Las capturas de las pantallas **no son montajes**. Salen del mismo código de di
 | Packs de Looper | Solo los de djay | Selector de packs (con imágenes) en la perilla Browse y app **Looper Pack Maker**: loops propios **con sus nombres en djay** |
 | Overlays | Solo BPM y tono | También el loop al tocar la perilla, aunque no haya telemetría |
 | LEDs | FX Select apagado | FX Select tenue en reposo y a tope al presionar |
-| Herramientas | Terminal | **S8 Panel**, un panel de control que corre los scripts dentro de su ventana |
 
 ---
 
@@ -112,21 +111,7 @@ flowchart LR
 
 ---
 
-## 6. S8 Panel (app nueva)
-
-![S8 Panel](img/s8_panel.jpg)
-
-Panel para no usar la Terminal:
-
-- luces de estado del bridge y de djay;
-- abrir djay con el bridge, o cerrar el bridge;
-- abrir o recompilar Looper Pack Maker;
-- todos los scripts `.command` de la carpeta (se agregan solos);
-- los scripts **corren dentro del panel**: una pestaña por script con lo que va diciendo, Detener (como Control+C) y Copiar. Cada script corre en su propio grupo de procesos y guarda su salida en `logs/`, así que cerrar el panel no detiene el bridge. Solo un script que pide la contraseña de la Mac se abre en Terminal.
-
----
-
-## 7. LEDs
+## 6. LEDs
 
 | Botón | Antes | Después |
 |---|---|---|
@@ -134,7 +119,7 @@ Panel para no usar la Terminal:
 
 ---
 
-## 8. Límites conocidos
+## 7. Límites conocidos
 
 - **Nombres de efectos:** djay no los envía por SYSTEM ONE ni por PERFORMER. También se probó la salida `beatFxDisplayIndex` del mapeo del DDJ-GRV6, y djay no la actualiza al cambiar de efecto.
 - **Packs de Looper nuevos:** djay solo carga los packs de su catálogo. Por eso Looper Pack Maker reemplaza packs existentes en vez de crear packs nuevos.
@@ -146,7 +131,7 @@ Panel para no usar la Terminal:
 
 ---
 
-## 9. Archivos
+## 8. Archivos
 
 | Archivo | Cambio |
 |---|---|
@@ -164,7 +149,6 @@ Panel para no usar la Terminal:
 | `src/file_waveform.rs` | nuevo: waveform completa de C/D decodificada del archivo de audio (symphonia) |
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controles y +56 salidas para el Looper de djay (canal MIDI 5); no se quitó nada |
 | `tools/looper-pack-maker/` | app nueva; `src/djaydb.rs` renombra los loops en la biblioteca de djay |
-| `tools/s8-panel/` | panel de control nuevo |
 
 Pasan las 83 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
 
