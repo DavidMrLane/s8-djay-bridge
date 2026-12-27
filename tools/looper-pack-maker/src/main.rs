@@ -529,6 +529,15 @@ impl App {
             self.move_loop(*from, place);
             return;
         }
+        // Hovering a loop shows an X in its corner that removes it.
+        let close = egui::Rect::from_center_size(rect.right_top() + Vec2::new(-13.0, 13.0), Vec2::splat(18.0));
+        let pointer = ui.ctx().pointer_hover_pos();
+        let show_close = entry.is_some() && response.hovered() && ui.ctx().dragged_id().is_none();
+        let on_close = show_close && pointer.is_some_and(|p| close.contains(p));
+        if response.clicked() && on_close {
+            self.remove(place);
+            return;
+        }
         if response.double_clicked() && entry.is_some() {
             self.toggle_play(place);
         } else if response.clicked() {
@@ -562,7 +571,7 @@ impl App {
                 let (detail, detail_color) = match fit {
                     Fit::Bars(bars) => (format!("{bars} {}", if bars == 1 { "bar" } else { "bars" }), Color32::from_gray(215)),
                     Fit::Stretch { bars, from_bpm } => (
-                        format!("{bars} {} · {:.0}→{:.0}", if bars == 1 { "bar" } else { "bars" }, from_bpm, self.bpm),
+                        format!("{bars} {} · {:.0} to {:.0} BPM", if bars == 1 { "bar" } else { "bars" }, from_bpm, self.bpm),
                         Color32::from_rgb(255, 210, 110),
                     ),
                     Fit::OffTempo { .. } => (format!("At {:.1} BPM", entry.tempo(self.bpm)), Color32::from_rgb(255, 120, 120)),
@@ -584,6 +593,14 @@ impl App {
                     );
                 }
             }
+        }
+        if show_close {
+            let bg = if on_close { Color32::from_rgb(200, 60, 60) } else { Color32::from_black_alpha(160) };
+            painter.circle_filled(close.center(), 9.0, bg);
+            let d = 4.0;
+            let stroke = Stroke::new(1.6_f32, Color32::WHITE);
+            painter.line_segment([close.center() + Vec2::new(-d, -d), close.center() + Vec2::new(d, d)], stroke);
+            painter.line_segment([close.center() + Vec2::new(-d, d), close.center() + Vec2::new(d, -d)], stroke);
         }
         if self.selected == Some(place) {
             painter.rect_stroke(rect.shrink(1.0), radius, Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
@@ -914,12 +931,16 @@ impl eframe::App for App {
                         });
                     }
                 });
-                ui.add_space(12.0);
-                ui.separator();
-                ui.label(format!("Unassigned ({}) — drag here to take a loop out of the grid", self.tray.len()));
+                // Loops that didn't fit on the grid (more than 48, or too many for one kind of
+                // track) wait here; the row only shows while there are any.
+                if !self.tray.is_empty() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.label(format!("Not on the grid ({}) — drag them into a slot", self.tray.len()));
+                }
                 let width = ui.available_width();
                 let per_row = ((width + GAP) / (CELL.x + GAP)).floor().max(1.0) as usize;
-                let count = self.tray.len() + 1;
+                let count = if self.tray.is_empty() { 0 } else { self.tray.len() + 1 };
                 for row in 0..count.div_ceil(per_row) {
                     ui.horizontal(|ui| {
                         for i in row * per_row..((row + 1) * per_row).min(count) {
