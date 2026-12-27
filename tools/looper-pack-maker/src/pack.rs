@@ -52,6 +52,53 @@ pub fn fit(seconds: f64, bpm: f64) -> Fit {
     Fit::OffTempo { measured }
 }
 
+/// Tempo written in a file name, such as "Bass_128bpm", "Kick 124 BPM" or "bpm95_Drums".
+pub fn name_bpm(name: &str) -> Option<f64> {
+    let lower = name.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let number = &lower[start..i];
+            let after = lower[i..].trim_start_matches([' ', '_', '-']);
+            let before = lower[..start].trim_end_matches([' ', '_', '-']);
+            if (after.starts_with("bpm") || before.ends_with("bpm"))
+                && let Ok(bpm) = number.trim_end_matches('.').parse::<f64>()
+                && (40.0..=250.0).contains(&bpm)
+            {
+                return Some(bpm);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+impl Loop {
+    /// The loop's tempo: from its tags, else its file name, else its length (whole bars
+    /// nearest `reference`).
+    pub fn tempo(&self, reference: f64) -> f64 {
+        self.audio
+            .tag_bpm
+            .or_else(|| name_bpm(&self.name))
+            .unwrap_or_else(|| loop_bpm(self.seconds(), reference))
+    }
+}
+
+/// The tempo most of these loops share, rounded to a whole BPM.
+pub fn common_tempo<'a>(loops: impl Iterator<Item = &'a Loop>, reference: f64) -> Option<f64> {
+    let mut counts = std::collections::BTreeMap::<i64, usize>::new();
+    for l in loops {
+        *counts.entry(l.tempo(reference).round() as i64).or_default() += 1;
+    }
+    counts.into_iter().max_by_key(|&(_, n)| n).map(|(bpm, _)| bpm as f64)
+}
+
 /// The tempo a loop most likely has: the whole-bar length nearest the pack tempo.
 pub fn loop_bpm(seconds: f64, pack_bpm: f64) -> f64 {
     BAR_CHOICES
@@ -144,6 +191,8 @@ pub struct Draft {
     pub name: String,
     pub author: String,
     pub bpm: f64,
+    /// Test: write `bpm` into the target pack even if djay's pack has another tempo.
+    pub change_bpm: bool,
     pub image: Option<PathBuf>,
     pub tracks: Vec<Track>,
 }
@@ -237,7 +286,7 @@ fn build(draft: &Draft, staging: &Path, id: &str, cover: &[u8]) -> Result<Summar
         // djay's packs always have 8 tracks × 6 loops, so a free slot gets one silent bar.
         let frames = bar_frames(1, draft.bpm);
         let file_name = format!("{} vacio {}.flac", clean_file_name(label), slot + 1);
-        std::fs::write(staging.join(&file_name), audio::encode_flac(&Audio { samples: vec![0.0; frames * 2] })?)?;
+        std::fs::write(staging.join(&file_name), audio::encode_flac(&Audio { samples: vec![0.0; frames * 2], ..Default::default() })?)?;
         Ok(IndexSample { file_name, duration: rounded(frames) })
     };
     for track in &draft.tracks {
@@ -298,7 +347,7 @@ pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result
     if target.own {
         bail!("choose one of djay's packs as the target");
     }
-    if (draft.bpm - target.bpm).abs() > 0.01 {
+    if !draft.change_bpm && (draft.bpm - target.bpm).abs() > 0.01 {
         bail!("the BPM must match the target pack ({})", target.bpm);
     }
     let backup = backups.join(&target.id);
@@ -555,6 +604,19 @@ mod tests {
     }
 
     #[test]
+    fn tempo_from_file_names() {
+        assert_eq!(name_bpm("Bass_128bpm_Am"), Some(128.0));
+        assert_eq!(name_bpm("Kick 124 BPM"), Some(124.0));
+        assert_eq!(name_bpm("bpm95_Drums"), Some(95.0));
+        assert_eq!(name_bpm("Pad 2 Am"), None);
+        assert_eq!(name_bpm("Loop 300bpm"), None);
+        let l = |name: &str, seconds: f64| Loop { name: name.into(), audio: Arc::new(Audio { samples: vec![0.0; (seconds * 44_100.0) as usize * 2], ..Default::default() }) };
+        // 3.75 s = 2 bars at 128.
+        let loops = [l("a", 3.75), l("b 128bpm", 1.0), l("c", 7.5)];
+        assert_eq!(common_tempo(loops.iter(), 124.0), Some(128.0));
+    }
+
+    #[test]
     fn classify_names() {
         assert_eq!(classify("Kicks 1").0, "Kicks");
         assert_eq!(classify("120_Snare_Loop").0, "Claps");
@@ -595,9 +657,9 @@ mod write_tests {
         let mut tracks: Vec<Track> = (0..TRACKS)
             .map(|_| Track { label: "Kicks".into(), category: "Drums".into(), slots: Default::default() })
             .collect();
-        tracks[0].slots[0] = Some(Loop { name: "a".into(), audio: Arc::new(Audio { samples: tone(1.936) }) });
-        tracks[1].slots[2] = Some(Loop { name: "b".into(), audio: Arc::new(Audio { samples: tone(3.0) }) });
-        let draft = Draft { name: "Mi Pack".into(), author: "".into(), bpm: 124.0, image: None, tracks };
+        tracks[0].slots[0] = Some(Loop { name: "a".into(), audio: Arc::new(Audio { samples: tone(1.936), ..Default::default() }) });
+        tracks[1].slots[2] = Some(Loop { name: "b".into(), audio: Arc::new(Audio { samples: tone(3.0), ..Default::default() }) });
+        let draft = Draft { name: "Mi Pack".into(), author: "".into(), bpm: 124.0, change_bpm: false, image: None, tracks };
 
         let summary = install_over(&draft, &target, &backups).unwrap();
         assert_eq!(summary.included, 1);

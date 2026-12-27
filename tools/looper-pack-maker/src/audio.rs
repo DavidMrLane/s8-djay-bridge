@@ -17,9 +17,11 @@ use symphonia::core::{
 pub const RATE: u32 = 44_100;
 
 /// Interleaved stereo samples at [`RATE`].
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Audio {
     pub samples: Vec<f32>,
+    /// Tempo written in the file's tags (ID3 TBPM, MP4 tmpo, Vorbis BPM), if any.
+    pub tag_bpm: Option<f64>,
 }
 
 impl Audio {
@@ -35,7 +37,7 @@ impl Audio {
     pub fn fit(&self, frames: usize) -> Audio {
         let mut samples = self.samples.clone();
         samples.resize(frames * 2, 0.0);
-        Audio { samples }
+        Audio { samples, tag_bpm: self.tag_bpm }
     }
 }
 
@@ -50,6 +52,19 @@ pub fn decode(path: &Path) -> Result<Audio> {
     let probed = symphonia::default::get_probe()
         .format(&hint, stream, &options, &MetadataOptions::default())
         .map_err(|e| anyhow::anyhow!("unrecognised audio format ({e})"))?;
+    let mut probed = probed;
+    let mut tag_bpm = None;
+    let mut read_bpm = |revision: Option<&symphonia::core::meta::MetadataRevision>| {
+        for tag in revision.into_iter().flat_map(|r| r.tags()) {
+            if tag.std_key == Some(symphonia::core::meta::StandardTagKey::Bpm)
+                && let Some(bpm) = tag.value.to_string().trim().replace(',', ".").parse::<f64>().ok().filter(|b| (40.0..=250.0).contains(b))
+            {
+                tag_bpm = Some(bpm);
+            }
+        }
+    };
+    read_bpm(probed.metadata.get().as_ref().and_then(|m| m.current()));
+    read_bpm(probed.format.metadata().current());
     let mut format = probed.format;
     let track = format.default_track().context("the file has no audio")?;
     let track_id = track.id;
@@ -98,7 +113,7 @@ pub fn decode(path: &Path) -> Result<Audio> {
         samples.push(l);
         samples.push(r);
     }
-    Ok(Audio { samples })
+    Ok(Audio { samples, tag_bpm })
 }
 
 fn resample(left: Vec<f32>, right: Vec<f32>, from: u32) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -171,7 +186,7 @@ mod tests {
     #[test]
     fn flac_with_short_last_block_decodes() {
         // 85 355 frames = 1 bar at 124 BPM; the last FLAC block is shorter than the rest.
-        let audio = super::Audio { samples: vec![0.1; 85_355 * 2] };
+        let audio = super::Audio { samples: vec![0.1; 85_355 * 2], ..Default::default() };
         let path = std::env::temp_dir().join("lpm-short-block.flac");
         std::fs::write(&path, super::encode_flac(&audio).unwrap()).unwrap();
         assert_eq!(super::decode(&path).unwrap().frames(), 85_355);

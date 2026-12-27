@@ -78,6 +78,8 @@ struct App {
     image: Option<PathBuf>,
     /// Picture shown for the pack: the chosen image, else the target pack's own.
     cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    /// Test: install at your loops' tempo instead of the target pack's.
+    own_bpm: bool,
     tracks: Vec<Track>,
     tray: Vec<Loop>,
     selected: Option<Place>,
@@ -115,6 +117,7 @@ impl App {
             bpm: 124.0,
             image: None,
             cover: None,
+            own_bpm: false,
             tracks: empty_tracks(),
             tray: Vec::new(),
             selected: None,
@@ -304,6 +307,7 @@ impl App {
             name: self.name.clone(),
             author: self.author.clone(),
             bpm: self.bpm,
+            change_bpm: self.own_bpm,
             image: self.image.clone(),
             tracks: self
                 .tracks
@@ -313,6 +317,14 @@ impl App {
         };
         self.busy = true;
         self.status = format!("Installing over “{}”…", target.name);
+        let tempo_note = (self.own_bpm && (self.bpm - target.bpm).abs() > 0.01).then(|| {
+            format!(
+                " Test: the pack's tempo was changed from {} to {} BPM. Play it in djay with a {} BPM track and check the loops stay in sync.",
+                target.bpm,
+                self.bpm.round(),
+                self.bpm.round()
+            )
+        });
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
             let result = pack::backups_dir()
@@ -324,6 +336,9 @@ impl App {
                     );
                     if !summary.skipped.is_empty() {
                         message.push_str(&format!(" Off tempo, left out: {}.", summary.skipped.join(", ")));
+                    }
+                    if let Some(note) = &tempo_note {
+                        message.push_str(note);
                     }
                     (target.id.clone(), message)
                 })
@@ -552,7 +567,7 @@ impl App {
                         Color32::from_gray(215),
                     ),
                     Fit::OffTempo { .. } => (
-                        format!("At {:.1} BPM", pack::loop_bpm(entry.seconds(), self.bpm)),
+                        format!("At {:.1} BPM", entry.tempo(self.bpm)),
                         Color32::from_rgb(255, 120, 120),
                     ),
                 };
@@ -717,7 +732,9 @@ impl eframe::App for App {
                                 let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
                                 if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
                                     self.target = Some(id.clone());
-                                    self.bpm = *bpm;
+                                    if !self.own_bpm {
+                                        self.bpm = *bpm;
+                                    }
                                 }
                             }
                             // The rest of djay's catalogue: shown so you know what exists. djay only plays
@@ -743,7 +760,31 @@ impl eframe::App for App {
                             self.view_pack(&id);
                         }
                         ui.add_space(12.0);
-                        ui.label(format!("BPM {}", self.bpm.round()));
+                        if self.own_bpm {
+                            ui.label("BPM");
+                            ui.add_sized([56.0, 24.0], egui::DragValue::new(&mut self.bpm).range(40.0..=250.0).speed(0.2).fixed_decimals(0));
+                            self.bpm = self.bpm.round();
+                        } else {
+                            ui.label(format!("BPM {}", self.bpm.round()));
+                        }
+                        let toggle = ui
+                            .checkbox(&mut self.own_bpm, "My loops' BPM (test)")
+                            .on_hover_text("Install at your loops' tempo (read from tags, file name or length) instead of the pack's. djay may ignore it: check sync.");
+                        if toggle.changed() {
+                            self.bpm = if self.own_bpm {
+                                let reference = self.bpm;
+                                pack::common_tempo(
+                                    self.tracks.iter().flat_map(|t| t.slots.iter().flatten()).chain(self.tray.iter()),
+                                    reference,
+                                )
+                                .unwrap_or(reference)
+                            } else {
+                                self.target
+                                    .as_ref()
+                                    .and_then(|id| self.packs.iter().find(|p| &p.id == id))
+                                    .map_or(self.bpm, |p| p.bpm)
+                            };
+                        }
                         ui.add_space(12.0);
                         ui.label("Author");
                         ui.add_sized([110.0, 24.0], egui::TextEdit::singleline(&mut self.author));
