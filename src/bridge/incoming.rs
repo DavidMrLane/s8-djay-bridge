@@ -42,6 +42,7 @@ impl Bridge {
                     let side = self.controller.deck_side(deck);
                     let visible = self.ui.active_decks[side] == deck;
                     if name == "play" {
+                        tracing::debug!(target: "s8_play", deck, ?value, "Play light from djay");
                         self.decks[deck].playing = !matches!(value, LedValue::Off);
                         if deck >= 2 {
                             tracing::debug!(target: "s8_performer", deck = deck + 1, playing = self.decks[deck].playing, "Play feedback");

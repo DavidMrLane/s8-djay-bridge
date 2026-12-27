@@ -370,6 +370,7 @@ impl DeckDisplay {
     }
 
     pub fn clear_overview(&mut self) {
+        tracing::debug!(target: "s8_overview", parts = self.overview_parts.len(), "Overview cleared");
         self.overview_parts.clear();
         self.overview_pixels.clear();
         self.overview.clear();
@@ -413,6 +414,7 @@ impl DeckDisplay {
                     return;
                 }
                 self.overview_parts.insert(part, pixels);
+                tracing::debug!(target: "s8_overview", part, parts = self.overview_parts.len(), of = count, "Overview part");
                 if self.overview_parts.len() == count {
                     let pixels: Vec<_> = self.overview_parts.values().flatten().copied().collect();
                     if pixels.len() != total {

@@ -396,6 +396,18 @@ impl Bridge {
     ) {
         if let Some(mut message) = mapping::button_message(&name, pressed) {
             let deck = usize::from(message[0] & 0x0f);
+            if message[1] == 0 {
+                tracing::debug!(
+                    target: "s8_play",
+                    side = deck,
+                    pressed,
+                    shift = self.sides[deck].shift,
+                    active = self.ui.active_decks[deck],
+                    playing = self.decks[self.ui.active_decks[deck]].playing,
+                    ?message,
+                    "Play button"
+                );
+            }
             if message[1] == 0 && pressed && self.sides[deck].shift {
                 let active = self.ui.active_decks[deck] as u8;
                 let scheduled_play = vec![0xbf, 40 + active, 127];
