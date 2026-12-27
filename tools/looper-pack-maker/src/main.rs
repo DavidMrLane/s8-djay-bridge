@@ -80,8 +80,8 @@ struct App {
     image: Option<PathBuf>,
     /// Picture shown for the pack: the chosen image, else the target pack's own.
     cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
-    /// Test: install at your loops' tempo instead of the target pack's.
-    own_bpm: bool,
+    /// Stretch loops at another tempo to the pack's.
+    stretch: bool,
     tracks: Vec<Track>,
     tray: Vec<Loop>,
     selected: Option<Place>,
@@ -119,7 +119,7 @@ impl App {
             bpm: 124.0,
             image: None,
             cover: None,
-            own_bpm: false,
+            stretch: true,
             tracks: empty_tracks(),
             tray: Vec::new(),
             selected: None,
@@ -287,9 +287,10 @@ impl App {
             return;
         };
         use rodio::Source;
-        let audio = match pack::fit(entry.seconds(), self.bpm) {
-            Fit::Bars(bars) => entry.audio.fit(pack::bar_frames(bars, self.bpm)),
-            Fit::OffTempo { .. } => (*entry.audio).clone(),
+        // Preview what will go into the pack: trimmed or stretched to its length.
+        let audio = match pack::render(&entry, self.bpm, self.stretch) {
+            Some((audio, _)) => audio,
+            None => (*entry.audio).clone(),
         };
         let source = rodio::buffer::SamplesBuffer::new(2, audio::RATE, audio.samples).repeat_infinite();
         preview.sink.append(source);
@@ -309,7 +310,7 @@ impl App {
             name: self.name.clone(),
             author: self.author.clone(),
             bpm: self.bpm,
-            change_bpm: self.own_bpm,
+            stretch: self.stretch,
             image: self.image.clone(),
             tracks: self
                 .tracks
@@ -319,14 +320,6 @@ impl App {
         };
         self.busy = true;
         self.status = format!("Installing over “{}”…", target.name);
-        let tempo_note = (self.own_bpm && (self.bpm - target.bpm).abs() > 0.01).then(|| {
-            format!(
-                " Test: the pack's tempo was changed from {} to {} BPM. Play it in djay with a {} BPM track and check the loops stay in sync.",
-                target.bpm,
-                self.bpm.round(),
-                self.bpm.round()
-            )
-        });
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
             let result = pack::backups_dir()
@@ -339,8 +332,8 @@ impl App {
                     if !summary.skipped.is_empty() {
                         message.push_str(&format!(" Off tempo, left out: {}.", summary.skipped.join(", ")));
                     }
-                    if let Some(note) = &tempo_note {
-                        message.push_str(note);
+                    if summary.stretched > 0 {
+                        message.push_str(&format!(" {} stretched to {} BPM.", summary.stretched, target.bpm));
                     }
                     (target.id.clone(), message)
                 })
@@ -523,7 +516,7 @@ impl App {
             .iter()
             .flat_map(|t| t.slots.iter().flatten())
             .chain(self.tray.iter())
-            .filter(|l| matches!(pack::fit(l.seconds(), self.bpm), Fit::OffTempo { .. }))
+            .filter(|l| matches!(pack::fit_loop(l, self.bpm, self.stretch), Fit::OffTempo { .. }))
             .count()
     }
 
@@ -552,9 +545,9 @@ impl App {
                 painter.text(rect.center(), Align2::CENTER_CENTER, "empty", FontId::proportional(12.0), Color32::from_gray(90));
             }
             Some(entry) => {
-                let fit = pack::fit(entry.seconds(), self.bpm);
+                let fit = pack::fit_loop(entry, self.bpm, self.stretch);
                 let fill = match fit {
-                    Fit::Bars(_) => Color32::from_rgb(color[0] / 3 + 20, color[1] / 3 + 20, color[2] / 3 + 20),
+                    Fit::Bars(_) | Fit::Stretch { .. } => Color32::from_rgb(color[0] / 3 + 20, color[1] / 3 + 20, color[2] / 3 + 20),
                     Fit::OffTempo { .. } => Color32::from_gray(48),
                 };
                 painter.rect_filled(rect, radius, fill);
@@ -567,6 +560,10 @@ impl App {
                     Fit::Bars(bars) => (
                         format!("{bars} {}", if bars == 1 { "bar" } else { "bars" }),
                         Color32::from_gray(215),
+                    ),
+                    Fit::Stretch { bars, from_bpm } => (
+                        format!("{bars} {} · {:.0}→{:.0}", if bars == 1 { "bar" } else { "bars" }, from_bpm, self.bpm),
+                        Color32::from_rgb(255, 210, 110),
                     ),
                     Fit::OffTempo { .. } => (
                         format!("At {:.1} BPM", entry.tempo(self.bpm)),
@@ -755,9 +752,7 @@ impl eframe::App for App {
                                     let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
                                     if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
                                         self.target = Some(id.clone());
-                                        if !self.own_bpm {
-                                            self.bpm = *bpm;
-                                        }
+                                        self.bpm = *bpm;
                                     }
                                 }
                                 // The rest of djay's catalogue: shown so you know what exists. djay only plays
@@ -779,37 +774,14 @@ impl eframe::App for App {
                         {
                             self.view_pack(&id);
                         }
-                        if self.own_bpm {
-                            ui.add_sized(size(1.0), egui::DragValue::new(&mut self.bpm).range(40.0..=250.0).speed(0.2).fixed_decimals(0).suffix(" BPM"));
-                            self.bpm = self.bpm.round();
-                        } else {
-                            ui.allocate_ui_with_layout(size(1.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                                ui.label(format!("{} BPM", self.bpm.round()));
-                            });
-                        }
-                        let mut toggle = None;
+                        ui.allocate_ui_with_layout(size(1.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                            ui.label(format!("{} BPM", self.bpm.round()));
+                        });
                         ui.allocate_ui_with_layout(size(2.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.set_min_size(size(2.0));
-                            toggle = Some(
-                                ui.checkbox(&mut self.own_bpm, "My loops' BPM (test)")
-                                    .on_hover_text("Install at your loops' tempo (read from tags, file name or length) instead of the pack's. djay may ignore it: check sync."),
-                            );
+                            ui.checkbox(&mut self.stretch, "Stretch loops to pack tempo")
+                                .on_hover_text("Loops at another tempo (from their tags, file name or length) are sped up or slowed down to the pack's tempo, keeping their pitch.");
                         });
-                        if toggle.is_some_and(|t| t.changed()) {
-                            self.bpm = if self.own_bpm {
-                                let reference = self.bpm;
-                                pack::common_tempo(
-                                    self.tracks.iter().flat_map(|t| t.slots.iter().flatten()).chain(self.tray.iter()),
-                                    reference,
-                                )
-                                .unwrap_or(reference)
-                            } else {
-                                self.target
-                                    .as_ref()
-                                    .and_then(|id| self.packs.iter().find(|p| &p.id == id))
-                                    .map_or(self.bpm, |p| p.bpm)
-                            };
-                        }
                         if !self.catalog.is_empty() {
                             let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
                             text_cell(ui, 1.0, egui::RichText::new(format!("{installed} of {} downloaded", self.catalog.len())).small().weak());

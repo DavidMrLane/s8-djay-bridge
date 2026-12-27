@@ -100,7 +100,7 @@ flowchart LR
 ```
 
 - 8 tracks × 6 loops grid with preview (Space or double-click).
-- BPM is locked to the target pack. There is no time-stretching: loops that don't fit are only flagged.
+- BPM is locked to the target pack (djay keeps each pack's tempo in its own database). Loops at another tempo are stretched to it, keeping their pitch; the tempo comes from the file's BPM tag, its name ("128bpm") or its length.
 - Buttons to listen to the target pack, restore the original, delete custom packs, and export or import as ZIP.
 - The target list also shows the rest of djay's Looper catalogue (read from djay's own cache), marked free or subscription, so you can see which packs to download in djay first.
 

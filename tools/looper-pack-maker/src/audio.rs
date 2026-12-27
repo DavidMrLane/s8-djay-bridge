@@ -181,8 +181,98 @@ pub fn encode_flac(audio: &Audio) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+/// Changes a loop's length to exactly `out_frames` without changing its pitch (WSOLA:
+/// windowed pieces of the input, each shifted a little to line up with the last one, then
+/// overlap-added). The loop is read and written as a circle, so the end joins the start
+/// without a click when djay repeats it.
+pub fn stretch(audio: &Audio, out_frames: usize) -> Audio {
+    const WINDOW: usize = 2048;
+    const HOP: usize = WINDOW / 2;
+    const SEEK: usize = 512;
+    let input = audio.frames();
+    if input == 0 || out_frames == 0 {
+        return Audio { samples: vec![0.0; out_frames * 2], tag_bpm: audio.tag_bpm };
+    }
+    if input == out_frames {
+        return audio.clone();
+    }
+    let at = |i: usize, ch: usize| audio.samples[(i % input) * 2 + ch];
+    let mono = |i: usize| (at(i, 0) + at(i, 1)) * 0.5;
+    let window: Vec<f32> = (0..WINDOW)
+        .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / WINDOW as f64).cos()) as f32)
+        .collect();
+    let mut out = vec![0.0f32; out_frames * 2];
+    let mut weight = vec![0.0f32; out_frames];
+    let step_in = HOP as f64 * input as f64 / out_frames as f64;
+    let frames = out_frames.div_ceil(HOP);
+    // Input position of the previous piece; the next should continue it naturally.
+    let mut previous = 0usize;
+    for k in 0..frames {
+        let nominal = (k as f64 * step_in).round() as usize + input * 4;
+        let position = if k == 0 {
+            nominal
+        } else {
+            // Pick the offset whose start best matches what follows the previous piece.
+            let natural = previous + HOP;
+            let mut best = (f32::MIN, nominal);
+            for offset in (0..=2 * SEEK).step_by(4) {
+                let candidate = nominal + offset - SEEK;
+                let mut score = 0.0f32;
+                for i in (0..WINDOW - HOP).step_by(4) {
+                    score += mono(candidate + i) * mono(natural + i);
+                }
+                if score > best.0 {
+                    best = (score, candidate);
+                }
+            }
+            best.1
+        };
+        previous = position;
+        for i in 0..WINDOW {
+            let o = (k * HOP + i) % out_frames;
+            let w = window[i];
+            out[o * 2] += at(position + i, 0) * w;
+            out[o * 2 + 1] += at(position + i, 1) * w;
+            weight[o] += w;
+        }
+    }
+    for (o, w) in weight.iter().enumerate() {
+        if *w > 1e-3 {
+            out[o * 2] /= w;
+            out[o * 2 + 1] /= w;
+        }
+    }
+    Audio { samples: out, tag_bpm: audio.tag_bpm }
+}
+
 #[cfg(test)]
 mod tests {
+    fn sine(freq: f64, frames: usize) -> super::Audio {
+        let samples = (0..frames)
+            .flat_map(|i| {
+                let v = (2.0 * std::f64::consts::PI * freq * i as f64 / 44_100.0).sin() as f32 * 0.5;
+                [v, v]
+            })
+            .collect();
+        super::Audio { samples, ..Default::default() }
+    }
+
+    fn crossings(audio: &super::Audio) -> usize {
+        audio.samples.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count()
+    }
+
+    #[test]
+    fn stretch_keeps_pitch_and_hits_the_length() {
+        // 2 bars at 128 BPM stretched to 2 bars at 124 BPM.
+        let input = sine(440.0, 165_375);
+        let out = super::stretch(&input, 170_710);
+        assert_eq!(out.frames(), 170_710);
+        let rate_in = crossings(&input) as f64 / input.seconds();
+        let rate_out = crossings(&out) as f64 / out.seconds();
+        assert!((rate_in - rate_out).abs() / rate_in < 0.02, "{rate_in} vs {rate_out}");
+        assert!(out.samples.iter().all(|s| s.is_finite() && s.abs() <= 0.75));
+    }
+
     #[test]
     fn flac_with_short_last_block_decodes() {
         // 85 355 frames = 1 bar at 124 BPM; the last FLAC block is shorter than the rest.

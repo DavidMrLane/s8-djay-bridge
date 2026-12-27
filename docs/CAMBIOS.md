@@ -98,7 +98,7 @@ flowchart LR
 ```
 
 - Cuadrícula de 8 pistas × 6 loops, con vista previa (barra espaciadora o doble clic).
-- El BPM queda fijo al del pack destino. No estira el tiempo: solo avisa si un loop no cuadra.
+- El BPM queda fijo al del pack destino (djay guarda el tempo de cada pack en su propia base de datos). Los loops a otro tempo se estiran a ese tempo sin cambiar el tono; el tempo se lee de la etiqueta BPM del archivo, de su nombre ("128bpm") o de su largo.
 - Botones para escuchar el pack destino, restaurar el original, borrar packs propios y exportar o importar en ZIP.
 - La lista de destino también muestra el resto del catálogo de Looper de djay (leído de la caché de djay), marcado gratis o de suscripción, para saber cuáles bajar primero en djay.
 

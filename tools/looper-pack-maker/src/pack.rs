@@ -38,8 +38,46 @@ impl Loop {
 pub enum Fit {
     /// Close enough to `bars` whole bars.
     Bars(u32),
+    /// A whole number of bars at the loop's own tempo (`from_bpm`): stretched to the pack's.
+    Stretch { bars: u32, from_bpm: f64 },
     /// Not a whole bar length at this tempo; `measured` is in bars.
     OffTempo { measured: f64 },
+}
+
+/// The furthest a loop is stretched (faster or slower) to reach the pack tempo.
+pub const MAX_STRETCH: f64 = 0.3;
+
+/// How a loop goes into a pack at `bpm`: as it is, stretched to the pack tempo (when
+/// `stretch` is on and its own tempo is known well enough), or not at all.
+pub fn fit_loop(l: &Loop, bpm: f64, stretch: bool) -> Fit {
+    let direct = fit(l.seconds(), bpm);
+    if !stretch || matches!(direct, Fit::Bars(_)) {
+        return direct;
+    }
+    // A tempo guessed only from the length could be wrong, so it gets a much smaller range.
+    let (tempo, limit) = match l.stated_tempo() {
+        Some(tempo) => (tempo, MAX_STRETCH),
+        None => (l.tempo(bpm), 0.08),
+    };
+    match fit(l.seconds(), tempo) {
+        Fit::Bars(bars) if (bpm / tempo - 1.0).abs() <= limit => Fit::Stretch { bars, from_bpm: tempo },
+        _ => direct,
+    }
+}
+
+/// The loop's audio at exactly its length in the pack, or `None` when it doesn't fit.
+pub fn render(l: &Loop, bpm: f64, stretch: bool) -> Option<(Audio, usize)> {
+    match fit_loop(l, bpm, stretch) {
+        Fit::Bars(bars) => {
+            let frames = bar_frames(bars, bpm);
+            Some((l.audio.fit(frames), frames))
+        }
+        Fit::Stretch { bars, .. } => {
+            let frames = bar_frames(bars, bpm);
+            Some((audio::stretch(&l.audio, frames), frames))
+        }
+        Fit::OffTempo { .. } => None,
+    }
 }
 
 pub fn fit(seconds: f64, bpm: f64) -> Fit {
@@ -83,20 +121,13 @@ impl Loop {
     /// The loop's tempo: from its tags, else its file name, else its length (whole bars
     /// nearest `reference`).
     pub fn tempo(&self, reference: f64) -> f64 {
-        self.audio
-            .tag_bpm
-            .or_else(|| name_bpm(&self.name))
-            .unwrap_or_else(|| loop_bpm(self.seconds(), reference))
+        self.stated_tempo().unwrap_or_else(|| loop_bpm(self.seconds(), reference))
     }
-}
 
-/// The tempo most of these loops share, rounded to a whole BPM.
-pub fn common_tempo<'a>(loops: impl Iterator<Item = &'a Loop>, reference: f64) -> Option<f64> {
-    let mut counts = std::collections::BTreeMap::<i64, usize>::new();
-    for l in loops {
-        *counts.entry(l.tempo(reference).round() as i64).or_default() += 1;
+    /// The tempo written in the file's tags or name, if any.
+    pub fn stated_tempo(&self) -> Option<f64> {
+        self.audio.tag_bpm.or_else(|| name_bpm(&self.name))
     }
-    counts.into_iter().max_by_key(|&(_, n)| n).map(|(bpm, _)| bpm as f64)
 }
 
 /// The tempo a loop most likely has: the whole-bar length nearest the pack tempo.
@@ -191,8 +222,8 @@ pub struct Draft {
     pub name: String,
     pub author: String,
     pub bpm: f64,
-    /// Test: write `bpm` into the target pack even if djay's pack has another tempo.
-    pub change_bpm: bool,
+    /// Stretch loops recorded at another tempo to the pack's.
+    pub stretch: bool,
     pub image: Option<PathBuf>,
     pub tracks: Vec<Track>,
 }
@@ -268,6 +299,8 @@ pub fn read_catalog() -> Vec<CatalogPack> {
 
 pub struct Summary {
     pub included: usize,
+    /// Of those, how many were stretched to the pack tempo.
+    pub stretched: usize,
     pub skipped: Vec<String>,
 }
 
@@ -297,7 +330,7 @@ fn build_over(draft: &Draft, staging: &Path, backup: &Path, cover: &[u8]) -> Res
             std::fs::copy(entry.path(), staging.join(&name))?;
         }
     }
-    let mut summary = Summary { included: 0, skipped: Vec::new() };
+    let mut summary = Summary { included: 0, stretched: 0, skipped: Vec::new() };
     let mut names = Vec::new();
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     let tracks = original.get_mut("tracks").and_then(|t| t.as_array_mut()).context("the backup's index.json has no tracks")?;
@@ -310,17 +343,20 @@ fn build_over(draft: &Draft, staging: &Path, backup: &Path, cover: &[u8]) -> Res
         for (slot, sample) in list.iter_mut().enumerate() {
             let file_name = sample.get("fileName").and_then(|f| f.as_str()).context("a loop in the backup has no fileName")?.to_string();
             let entry = draft_track.and_then(|d| d.slots.get(slot)).and_then(|e| e.as_ref());
-            let fitted = entry.and_then(|e| match fit(e.seconds(), draft.bpm) {
-                Fit::Bars(bars) => Some((e, bar_frames(bars, draft.bpm))),
-                Fit::OffTempo { .. } => {
+            let fitted = entry.and_then(|e| match render(e, draft.bpm, draft.stretch) {
+                Some((audio, frames)) => Some((e, audio, frames)),
+                None => {
                     summary.skipped.push(e.name.clone());
                     None
                 }
             });
             let (audio, frames, mine) = match fitted {
-                Some((e, frames)) => {
+                Some((e, audio, frames)) => {
                     summary.included += 1;
-                    (e.audio.fit(frames), frames, clean_file_name(e.name.trim()))
+                    if matches!(fit_loop(e, draft.bpm, draft.stretch), Fit::Stretch { .. }) {
+                        summary.stretched += 1;
+                    }
+                    (audio, frames, clean_file_name(e.name.trim()))
                 }
                 // A free slot plays one silent bar; the S8 shows it as "—".
                 None => {
@@ -350,9 +386,6 @@ fn build_over(draft: &Draft, staging: &Path, backup: &Path, cover: &[u8]) -> Res
     if summary.included == 0 {
         bail!("no on-tempo loops to save");
     }
-    if draft.change_bpm {
-        original["bpm"] = serde_json::json!(draft.bpm.round() as i64);
-    }
     std::fs::write(staging.join("index.json"), serde_json::to_vec_pretty(&original)?)?;
     std::fs::write(staging.join("image.jpg"), cover)?;
     let custom = Index {
@@ -376,7 +409,7 @@ pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result
     if target.own {
         bail!("choose one of djay's packs as the target");
     }
-    if !draft.change_bpm && (draft.bpm - target.bpm).abs() > 0.01 {
+    if (draft.bpm - target.bpm).abs() > 0.01 {
         bail!("the BPM must match the target pack ({})", target.bpm);
     }
     let backup = backups.join(&target.id);
@@ -692,7 +725,12 @@ mod tests {
         let l = |name: &str, seconds: f64| Loop { name: name.into(), audio: Arc::new(Audio { samples: vec![0.0; (seconds * 44_100.0) as usize * 2], ..Default::default() }) };
         // 3.75 s = 2 bars at 128.
         let loops = [l("a", 3.75), l("b 128bpm", 1.0), l("c", 7.5)];
-        assert_eq!(common_tempo(loops.iter(), 124.0), Some(128.0));
+        assert_eq!(loops[1].tempo(124.0), 128.0);
+        // A 128 BPM loop goes into a 124 BPM pack only when stretching is on.
+        assert!(matches!(fit_loop(&loops[0], 124.0, false), Fit::OffTempo { .. }));
+        assert!(matches!(fit_loop(&loops[0], 124.0, true), Fit::Stretch { bars: 2, .. }));
+        let (_, frames) = render(&loops[0], 124.0, true).unwrap();
+        assert_eq!(frames, bar_frames(2, 124.0));
     }
 
     #[test]
@@ -759,7 +797,7 @@ mod write_tests {
             .collect();
         tracks[0].slots[0] = Some(Loop { name: "a".into(), audio: Arc::new(Audio { samples: tone(1.936), ..Default::default() }) });
         tracks[1].slots[2] = Some(Loop { name: "b".into(), audio: Arc::new(Audio { samples: tone(3.0), ..Default::default() }) });
-        let draft = Draft { name: "Mi Pack".into(), author: "".into(), bpm: 124.0, change_bpm: false, image: None, tracks };
+        let draft = Draft { name: "Mi Pack".into(), author: "".into(), bpm: 124.0, stretch: false, image: None, tracks };
 
         let summary = install_over(&draft, &target, &backups).unwrap();
         assert_eq!(summary.included, 1);
