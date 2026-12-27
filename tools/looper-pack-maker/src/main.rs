@@ -14,16 +14,8 @@ const GAP: f32 = 8.0;
 /// Height of the controls above the grid.
 const ROW: f32 = 28.0;
 /// Same track colours the S8 bridge uses for the Looper pads.
-const TRACK_COLORS: [[u8; 3]; TRACKS] = [
-    [0, 0, 255],
-    [32, 0, 255],
-    [80, 0, 140],
-    [255, 0, 192],
-    [255, 0, 0],
-    [255, 64, 0],
-    [255, 224, 0],
-    [0, 255, 0],
-];
+const TRACK_COLORS: [[u8; 3]; TRACKS] =
+    [[0, 0, 255], [32, 0, 255], [80, 0, 140], [255, 0, 192], [255, 0, 0], [255, 64, 0], [255, 224, 0], [0, 255, 0]];
 const AUDIO_EXTENSIONS: [&str; 7] = ["wav", "aif", "aiff", "mp3", "flac", "m4a", "ogg"];
 
 fn main() -> eframe::Result {
@@ -78,8 +70,11 @@ struct App {
     author: String,
     bpm: f64,
     image: Option<PathBuf>,
-    /// Picture shown for the pack: the chosen image, else the target pack's own.
-    cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    /// Pictures shown at the top: djay's pack (left) and yours (right).
+    djay_cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    own_cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    /// Asking whether djay may be closed for the install.
+    confirm_close: bool,
     /// Stretch loops at another tempo to the pack's.
     stretch: bool,
     tracks: Vec<Track>,
@@ -118,7 +113,9 @@ impl App {
             author: "Custom".into(),
             bpm: 124.0,
             image: None,
-            cover: None,
+            djay_cover: None,
+            own_cover: None,
+            confirm_close: false,
             stretch: true,
             tracks: empty_tracks(),
             tray: Vec::new(),
@@ -302,6 +299,13 @@ impl App {
         if self.busy {
             return;
         }
+        // djay reads a pack's loops when it loads it, so it is closed during the install
+        // and opened again afterwards. It asks first: djay may be playing.
+        if djay_running() && !self.confirm_close {
+            self.confirm_close = true;
+            return;
+        }
+        let close_djay = std::mem::take(&mut self.confirm_close);
         let Some(target) = self.target.as_ref().and_then(|id| self.packs.iter().find(|p| &p.id == id)).cloned() else {
             self.status = "First choose the djay pack your loops go into (Target pack).".into();
             return;
@@ -322,13 +326,18 @@ impl App {
         self.status = format!("Installing over “{}”…", target.name);
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
+            if close_djay && let Err(e) = quit_djay() {
+                let _ = tx.send(Job::Installed(Err(e)));
+                return;
+            }
             let result = pack::backups_dir()
                 .and_then(|backups| pack::install_over(&draft, &target, &backups))
                 .map(|summary| {
-                    let mut message = format!(
-                        "Done: {} loop(s) inside the “{}” pack. In djay, load another pack and come back to this one (or restart djay) to hear them.",
-                        summary.included, target.name
-                    );
+                    let mut message = if close_djay {
+                        format!("Done: {} loop(s) inside the “{}” pack. djay is opening again with them.", summary.included, target.name)
+                    } else {
+                        format!("Done: {} loop(s) inside the “{}” pack. Open djay and load it to hear them.", summary.included, target.name)
+                    };
                     if !summary.skipped.is_empty() {
                         message.push_str(&format!(" Off tempo, left out: {}.", summary.skipped.join(", ")));
                     }
@@ -338,6 +347,9 @@ impl App {
                     (target.id.clone(), message)
                 })
                 .map_err(|e| format!("Could not install: {e:#}"));
+            if close_djay {
+                let _ = std::process::Command::new("/usr/bin/open").args(["-a", "djay Pro"]).status();
+            }
             let _ = tx.send(Job::Installed(result));
         });
     }
@@ -403,39 +415,29 @@ impl App {
         let Some(view) = &self.viewing else { return };
         let mut open = true;
         let mut clicked: Option<PathBuf> = None;
-        let title = format!(
-            "Loops in “{}” · {} BPM{}",
-            view.name,
-            view.bpm.round(),
-            if view.modified { " · with your loops" } else { "" }
-        );
-        egui::Window::new(title)
-            .id(egui::Id::new("viewing"))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.label("Click a loop to hear it; click again to stop.");
-                ui.add_space(6.0);
-                ui.horizontal_top(|ui| {
-                    for (t, (category, loops)) in view.tracks.iter().enumerate().take(TRACKS) {
-                        ui.vertical(|ui| {
-                            ui.set_width(120.0);
-                            let [r, g, b] = TRACK_COLORS[t];
-                            let (strip, _) = ui.allocate_exact_size(Vec2::new(120.0, 4.0), Sense::hover());
-                            ui.painter().rect_filled(strip, CornerRadius::same(2), Color32::from_rgb(r, g, b));
-                            ui.label(category);
-                            for (name, path) in loops {
-                                let playing = self.playing_file.as_deref() == Some(path.as_path());
-                                let text = if playing { format!("▶ {}", truncate(name, 14)) } else { truncate(name, 16) };
-                                if ui.add_sized([120.0, 28.0], egui::Button::new(text).selected(playing)).clicked() {
-                                    clicked = Some(path.clone());
-                                }
+        let title = format!("Loops in “{}” · {} BPM{}", view.name, view.bpm.round(), if view.modified { " · with your loops" } else { "" });
+        egui::Window::new(title).id(egui::Id::new("viewing")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label("Click a loop to hear it; click again to stop.");
+            ui.add_space(6.0);
+            ui.horizontal_top(|ui| {
+                for (t, (category, loops)) in view.tracks.iter().enumerate().take(TRACKS) {
+                    ui.vertical(|ui| {
+                        ui.set_width(120.0);
+                        let [r, g, b] = TRACK_COLORS[t];
+                        let (strip, _) = ui.allocate_exact_size(Vec2::new(120.0, 4.0), Sense::hover());
+                        ui.painter().rect_filled(strip, CornerRadius::same(2), Color32::from_rgb(r, g, b));
+                        ui.label(category);
+                        for (name, path) in loops {
+                            let playing = self.playing_file.as_deref() == Some(path.as_path());
+                            let text = if playing { format!("▶ {}", truncate(name, 14)) } else { truncate(name, 16) };
+                            if ui.add_sized([120.0, 28.0], egui::Button::new(text).selected(playing)).clicked() {
+                                clicked = Some(path.clone());
                             }
-                        });
-                    }
-                });
+                        }
+                    });
+                }
             });
+        });
         if let Some(path) = clicked {
             self.toggle_play_file(&path);
         }
@@ -445,25 +447,21 @@ impl App {
         }
     }
 
-    /// Loads the picture for the chosen image or the target pack when either changes.
-    fn update_cover(&mut self, ctx: &egui::Context) {
-        let wanted = self.image.clone().or_else(|| {
-            let id = self.target.as_ref()?;
-            self.packs.iter().find(|p| &p.id == id).map(|p| p.dir.join("image.jpg"))
+    /// Loads the two pictures when the target pack or the chosen image changes.
+    fn update_covers(&mut self, ctx: &egui::Context) {
+        let target = self.target.as_ref().and_then(|id| self.packs.iter().find(|p| &p.id == id));
+        // djay's own picture: from the backup once this app has replaced the pack.
+        let djay = target.map(|p| {
+            pack::backups_dir()
+                .ok()
+                .map(|b| b.join(&p.id).join("image.jpg"))
+                .filter(|path| path.exists())
+                .unwrap_or_else(|| p.dir.join("image.jpg"))
         });
-        if self.cover.as_ref().map(|(path, _)| path) == wanted.as_ref() {
-            return;
-        }
-        // A picture that can't be read is remembered as missing, so it isn't retried every frame.
-        self.cover = wanted.map(|path| {
-            let texture = image::open(&path).ok().map(|picture| {
-                let picture = picture.thumbnail(144, 144).to_rgba8();
-                let size = [picture.width() as usize, picture.height() as usize];
-                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
-                ctx.load_texture("pack-cover", pixels, egui::TextureOptions::LINEAR)
-            });
-            (path, texture)
-        });
+        // Yours: the chosen image, else djay's stays.
+        let own = self.image.clone().or_else(|| djay.clone());
+        load_cover(ctx, &mut self.djay_cover, djay, "djay-cover");
+        load_cover(ctx, &mut self.own_cover, own, "own-cover");
     }
 
     fn refresh_packs(&mut self) {
@@ -552,27 +550,38 @@ impl App {
                 };
                 painter.rect_filled(rect, radius, fill);
                 if matches!(fit, Fit::OffTempo { .. }) {
-                    painter.rect_stroke(rect.shrink(1.0), radius, Stroke::new(2.0_f32, Color32::from_rgb(230, 50, 50)), egui::StrokeKind::Inside);
+                    painter.rect_stroke(
+                        rect.shrink(1.0),
+                        radius,
+                        Stroke::new(2.0_f32, Color32::from_rgb(230, 50, 50)),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 let name = truncate(&entry.name, 18);
                 painter.text(rect.left_top() + Vec2::new(8.0, 7.0), Align2::LEFT_TOP, name, FontId::proportional(13.0), Color32::WHITE);
                 let (detail, detail_color) = match fit {
-                    Fit::Bars(bars) => (
-                        format!("{bars} {}", if bars == 1 { "bar" } else { "bars" }),
-                        Color32::from_gray(215),
-                    ),
+                    Fit::Bars(bars) => (format!("{bars} {}", if bars == 1 { "bar" } else { "bars" }), Color32::from_gray(215)),
                     Fit::Stretch { bars, from_bpm } => (
                         format!("{bars} {} · {:.0}→{:.0}", if bars == 1 { "bar" } else { "bars" }, from_bpm, self.bpm),
                         Color32::from_rgb(255, 210, 110),
                     ),
-                    Fit::OffTempo { .. } => (
-                        format!("At {:.1} BPM", entry.tempo(self.bpm)),
-                        Color32::from_rgb(255, 120, 120),
-                    ),
+                    Fit::OffTempo { .. } => (format!("At {:.1} BPM", entry.tempo(self.bpm)), Color32::from_rgb(255, 120, 120)),
                 };
-                painter.text(rect.left_bottom() + Vec2::new(8.0, -7.0), Align2::LEFT_BOTTOM, detail, FontId::proportional(11.0), detail_color);
+                painter.text(
+                    rect.left_bottom() + Vec2::new(8.0, -7.0),
+                    Align2::LEFT_BOTTOM,
+                    detail,
+                    FontId::proportional(11.0),
+                    detail_color,
+                );
                 if self.playing == Some(place) {
-                    painter.text(rect.right_top() + Vec2::new(-8.0, 7.0), Align2::RIGHT_TOP, "▶", FontId::proportional(13.0), Color32::WHITE);
+                    painter.text(
+                        rect.right_top() + Vec2::new(-8.0, 7.0),
+                        Align2::RIGHT_TOP,
+                        "▶",
+                        FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
                 }
             }
         }
@@ -642,10 +651,8 @@ impl App {
         match what {
             "activate" => self.status = activate(&id),
             "export" => {
-                if let Some(target) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.zip", pack.name))
-                    .add_filter("Pack", &["zip"])
-                    .save_file()
+                if let Some(target) =
+                    rfd::FileDialog::new().set_file_name(format!("{}.zip", pack.name)).add_filter("Pack", &["zip"]).save_file()
                 {
                     self.status = match pack::backups_dir().and_then(|b| pack::export_zip(&pack.dir, &target, &b)) {
                         Ok(()) => format!("Exported to {}.", target.display()),
@@ -700,8 +707,9 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("pack").show(ctx, |ui| {
             ui.add_space(8.0);
-            self.update_cover(ctx);
+            self.update_covers(ctx);
             // Everything lines up with the loop grid below: widgets are 1, 2 or 3 loop columns wide.
+            // Left half: djay's pack (picture, name, BPM). Right half: yours (name, BPM, picture).
             let span = |n: f32| n * CELL.x + (n - 1.0) * GAP;
             let size = |n: f32| Vec2::new(span(n), ROW);
             ui.spacing_mut().item_spacing = Vec2::splat(GAP);
@@ -711,116 +719,139 @@ impl eframe::App for App {
                     ui.add(egui::Label::new(text).truncate());
                 });
             };
+            let target = self.target.as_ref().and_then(|id| self.packs.iter().find(|p| &p.id == id)).cloned();
             ui.horizontal(|ui| {
-                // Column 1: the pack's picture, as djay will show it, over all three rows.
-                let height = 3.0 * ROW + 2.0 * GAP;
+                let header = |ui: &mut egui::Ui, text: &str| {
+                    ui.allocate_ui_with_layout(Vec2::new(span(4.0), 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_size(Vec2::new(span(4.0), 16.0));
+                        ui.label(egui::RichText::new(text).small().strong().color(Color32::from_gray(150)));
+                    });
+                };
+                header(ui, "DJAY PACK (TARGET)");
+                header(ui, "YOUR PACK");
+            });
+            let height = 3.0 * ROW + 2.0 * GAP;
+            ui.horizontal(|ui| {
+                // Column 1: djay's picture.
                 let (slot, _) = ui.allocate_exact_size(Vec2::new(CELL.x, height), Sense::hover());
-                let rect = egui::Rect::from_center_size(slot.center(), Vec2::splat(height));
-                if let Some((_, Some(texture))) = &self.cover {
-                    ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                } else {
-                    ui.painter().rect_filled(rect, 4.0, Color32::from_gray(40));
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "No image", FontId::proportional(11.0), Color32::from_gray(110));
-                }
+                draw_cover(ui, slot, height, &self.djay_cover, "No pack");
+                // Columns 2–4: which djay pack, its name and tempo.
                 ui.vertical(|ui| {
-                    // Row 1: name, author, picture.
                     ui.horizontal(|ui| {
-                        ui.add_sized(size(2.0), egui::TextEdit::singleline(&mut self.name).hint_text("Pack name"));
+                        let targets: Vec<(String, String, f64)> =
+                            self.packs.iter().filter(|p| !p.own).map(|p| (p.id.clone(), p.name.clone(), p.bpm)).collect();
+                        let current = target.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Target pack…".into());
+                        ui.allocate_ui_with_layout(size(2.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("target").width(span(2.0)).height(480.0).selected_text(current).show_ui(ui, |ui| {
+                                            for (id, name, bpm) in &targets {
+                                                let modified = self.packs.iter().any(|p| &p.id == id && p.modified);
+                                                let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
+                                                if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
+                                                    self.target = Some(id.clone());
+                                                    self.bpm = *bpm;
+                                                }
+                                            }
+                                            // The rest of djay's catalogue: shown so you know what exists. djay only plays
+                                            // packs it has installed, so these have to be downloaded in djay first.
+                                            let missing: Vec<&pack::CatalogPack> =
+                                                self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
+                                            if !missing.is_empty() {
+                                                ui.separator();
+                                                ui.label(egui::RichText::new("Not downloaded · download them in djay to use them").small().weak());
+                                                for c in missing {
+                                                    let access = if c.is_free() { "free" } else { "subscription" };
+                                                    ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
+                                                }
+                                            }
+                                        });
+                        });
+                        if ui.add_enabled_ui(target.is_some(), |ui| ui.add_sized(size(1.0), egui::Button::new("Listen…"))).inner.clicked()
+                            && let Some(id) = self.target.clone()
+                        {
+                            self.view_pack(&id);
+                        }
+                    });
+                    ui.horizontal(|ui| match &target {
+                        Some(t) => {
+                            text_cell(ui, 2.0, egui::RichText::new(&t.name).strong().size(16.0));
+                            text_cell(ui, 1.0, egui::RichText::new(format!("{} BPM", t.bpm)).size(16.0));
+                        }
+                        None => text_cell(ui, 3.0, egui::RichText::new("Choose the djay pack your loops go into").weak()),
+                    });
+                    ui.horizontal(|ui| {
+                        let mut info = Vec::new();
+                        if target.as_ref().is_some_and(|t| t.modified) {
+                            info.push("has your loops (Restore in My packs)".to_string());
+                        }
+                        if !self.catalog.is_empty() {
+                            let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
+                            info.push(format!("{installed} of {} djay packs downloaded", self.catalog.len()));
+                        }
+                        text_cell(ui, 3.0, egui::RichText::new(info.join(" · ")).small().weak());
+                    });
+                });
+                // Columns 5–7: your pack's name, tempo and picture.
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(size(2.0), egui::TextEdit::singleline(&mut self.name).hint_text("New pack name"));
                         ui.add_sized(size(1.0), egui::TextEdit::singleline(&mut self.author).hint_text("Author"));
+                    });
+                    ui.horizontal(|ui| {
+                        let bpm = if target.is_some() { format!("{} BPM", self.bpm.round()) } else { "— BPM".into() };
+                        text_cell(ui, 1.0, egui::RichText::new(bpm).size(16.0));
                         if ui.add_sized(size(1.0), egui::Button::new("Image…")).clicked()
                             && let Some(path) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png"]).pick_file()
                         {
                             self.image = Some(path);
                         }
                         let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-                        text_cell(ui, 3.0, egui::RichText::new(image.unwrap_or_else(|| "No image chosen: keeps the pack's own".into())).weak());
+                        text_cell(ui, 1.0, egui::RichText::new(image.unwrap_or_else(|| "djay's picture".into())).small().weak());
                     });
-                    // Row 2: target pack and tempo.
                     ui.horizontal(|ui| {
-                        let targets: Vec<(String, String, f64)> =
-                            self.packs.iter().filter(|p| !p.own).map(|p| (p.id.clone(), p.name.clone(), p.bpm)).collect();
-                        let current = self
-                            .target
-                            .as_ref()
-                            .and_then(|id| targets.iter().find(|t| &t.0 == id))
-                            .map(|t| t.1.clone())
-                            .unwrap_or_else(|| "Target pack…".into());
-                        ui.allocate_ui_with_layout(size(2.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            egui::ComboBox::from_id_salt("target").width(span(2.0)).height(480.0).selected_text(current).show_ui(ui, |ui| {
-                                for (id, name, bpm) in &targets {
-                                    let modified = self.packs.iter().any(|p| &p.id == id && p.modified);
-                                    let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
-                                    if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
-                                        self.target = Some(id.clone());
-                                        self.bpm = *bpm;
-                                    }
-                                }
-                                // The rest of djay's catalogue: shown so you know what exists. djay only plays
-                                // packs it has installed, so these have to be downloaded in djay first.
-                                let missing: Vec<&pack::CatalogPack> =
-                                    self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
-                                if !missing.is_empty() {
-                                    ui.separator();
-                                    ui.label(egui::RichText::new("Not downloaded · download them in djay to use them").small().weak());
-                                    for c in missing {
-                                        let access = if c.is_free() { "free" } else { "subscription" };
-                                        ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
-                                    }
-                                }
-                            });
-                        });
-                        if ui.add_enabled_ui(self.target.is_some(), |ui| ui.add_sized(size(1.0), egui::Button::new("Listen…"))).inner.clicked()
-                            && let Some(id) = self.target.clone()
-                        {
-                            self.view_pack(&id);
-                        }
-                        ui.allocate_ui_with_layout(size(1.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                            ui.label(format!("{} BPM", self.bpm.round()));
-                        });
-                        ui.allocate_ui_with_layout(size(2.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_min_size(size(2.0));
+                        ui.allocate_ui_with_layout(size(3.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_size(size(3.0));
                             ui.checkbox(&mut self.stretch, "Stretch loops to pack tempo")
                                 .on_hover_text("Loops at another tempo (from their tags, file name or length) are sped up or slowed down to the pack's tempo, keeping their pitch.");
                         });
-                        if !self.catalog.is_empty() {
-                            let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
-                            text_cell(ui, 1.0, egui::RichText::new(format!("{installed} of {} downloaded", self.catalog.len())).small().weak());
-                        }
-                    });
-                    // Row 3: actions, one loop column each; Install sits last, over track 8.
-                    ui.horizontal(|ui| {
-                        let button = |ui: &mut egui::Ui, text: &str| ui.add_sized(size(1.0), egui::Button::new(text)).clicked();
-                        if button(ui, "Add loops…")
-                            && let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
-                        {
-                            self.import(paths);
-                        }
-                        if button(ui, "Sort by name") {
-                            self.reorder();
-                        }
-                        if button(ui, "Clear") {
-                            self.stop();
-                            self.tracks = empty_tracks();
-                            self.tray.clear();
-                            self.selected = None;
-                            self.manual = false;
-                        }
-                        if button(ui, "Open .zip…")
-                            && let Some(path) = rfd::FileDialog::new().add_filter("Pack", &["zip"]).pick_file()
-                        {
-                            self.open_pack(&path);
-                        }
-                        if button(ui, "My packs") {
-                            self.packs_open = true;
-                            self.refresh_packs();
-                        }
-                        ui.add_space(span(1.0) + GAP);
-                        let install = egui::Button::new(egui::RichText::new("Install").strong()).fill(Color32::from_rgb(40, 110, 200));
-                        if ui.add_enabled_ui(!self.busy, |ui| ui.add_sized(size(1.0), install)).inner.clicked() {
-                            self.install();
-                        }
                     });
                 });
+                // Column 8: your picture.
+                let (slot, _) = ui.allocate_exact_size(Vec2::new(CELL.x, height), Sense::hover());
+                draw_cover(ui, slot, height, &self.own_cover, "No image");
+            });
+            ui.add_space(4.0);
+            // Row 3: actions, one loop column each; Install sits last, over track 8.
+            ui.horizontal(|ui| {
+                let button = |ui: &mut egui::Ui, text: &str| ui.add_sized(size(1.0), egui::Button::new(text)).clicked();
+                if button(ui, "Add loops…")
+                    && let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
+                {
+                    self.import(paths);
+                }
+                if button(ui, "Sort by name") {
+                    self.reorder();
+                }
+                if button(ui, "Clear") {
+                    self.stop();
+                    self.tracks = empty_tracks();
+                    self.tray.clear();
+                    self.selected = None;
+                    self.manual = false;
+                }
+                if button(ui, "Open .zip…")
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Pack", &["zip"]).pick_file()
+                {
+                    self.open_pack(&path);
+                }
+                if button(ui, "My packs") {
+                    self.packs_open = true;
+                    self.refresh_packs();
+                }
+                ui.add_space(span(1.0) + GAP);
+                let install = egui::Button::new(egui::RichText::new("Install").strong()).fill(Color32::from_rgb(40, 110, 200));
+                if ui.add_enabled_ui(!self.busy, |ui| ui.add_sized(size(1.0), install)).inner.clicked() {
+                    self.install();
+                }
             });
             ui.add_space(8.0);
         });
@@ -831,7 +862,12 @@ impl eframe::App for App {
                 let selected = self.selected.and_then(|p| self.get(p).map(|l| (p, l.name.clone(), l.seconds())));
                 let enabled = selected.is_some();
                 let playing = selected.as_ref().is_some_and(|(p, ..)| self.playing == Some(*p));
-                if ui.add_enabled_ui(enabled, |ui| ui.add_sized([110.0, 26.0], egui::Button::new(if playing { "■ Stop" } else { "▶ Listen" }))).inner.clicked()
+                if ui
+                    .add_enabled_ui(enabled, |ui| {
+                        ui.add_sized([110.0, 26.0], egui::Button::new(if playing { "■ Stop" } else { "▶ Listen" }))
+                    })
+                    .inner
+                    .clicked()
                     && let Some((place, ..)) = &selected
                 {
                     self.toggle_play(*place);
@@ -860,7 +896,10 @@ impl eframe::App for App {
                             let [r, g, b] = TRACK_COLORS[t];
                             let (strip, _) = ui.allocate_exact_size(Vec2::new(CELL.x, 4.0), Sense::hover());
                             ui.painter().rect_filled(strip, CornerRadius::same(2), Color32::from_rgb(r, g, b));
-                            ui.add_sized([CELL.x, 24.0], egui::TextEdit::singleline(&mut self.tracks[t].label).hint_text(format!("Track {}", t + 1)));
+                            ui.add_sized(
+                                [CELL.x, 24.0],
+                                egui::TextEdit::singleline(&mut self.tracks[t].label).hint_text(format!("Track {}", t + 1)),
+                            );
                             egui::ComboBox::from_id_salt(("category", t))
                                 .width(CELL.x)
                                 .selected_text(self.tracks[t].category.clone())
@@ -891,6 +930,37 @@ impl eframe::App for App {
             });
         });
 
+        if self.confirm_close && !self.busy {
+            let mut choice = None;
+            egui::Window::new("Close djay?").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(
+                ctx,
+                |ui| {
+                    ui.label("djay Pro has to close while the pack is installed. It opens again when it's done.");
+                    ui.label(egui::RichText::new("If djay is playing, the music stops.").weak());
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([150.0, ROW], egui::Button::new("Cancel")).clicked() {
+                            choice = Some(false);
+                        }
+                        if ui
+                            .add_sized(
+                                [150.0, ROW],
+                                egui::Button::new(egui::RichText::new("Close djay and install").strong())
+                                    .fill(Color32::from_rgb(40, 110, 200)),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(true);
+                        }
+                    });
+                },
+            );
+            match choice {
+                Some(true) => self.install(),
+                Some(false) => self.confirm_close = false,
+                None => {}
+            }
+        }
         if self.packs_open {
             self.packs_window(ctx);
         }
@@ -900,28 +970,61 @@ impl eframe::App for App {
     }
 }
 
+/// Keeps `slot` showing the picture at `wanted`. A picture that can't be read is remembered
+/// as missing, so it isn't retried every frame.
+fn load_cover(ctx: &egui::Context, slot: &mut Option<(PathBuf, Option<egui::TextureHandle>)>, wanted: Option<PathBuf>, name: &str) {
+    if slot.as_ref().map(|(path, _)| path) == wanted.as_ref() {
+        return;
+    }
+    *slot = wanted.map(|path| {
+        let texture = image::open(&path).ok().map(|picture| {
+            let picture = picture.thumbnail(144, 144).to_rgba8();
+            let size = [picture.width() as usize, picture.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
+            ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR)
+        });
+        (path, texture)
+    });
+}
+
+/// Draws a pack picture (or an empty square) centred in `slot`.
+fn draw_cover(ui: &egui::Ui, slot: egui::Rect, side: f32, cover: &Option<(PathBuf, Option<egui::TextureHandle>)>, empty: &str) {
+    let rect = egui::Rect::from_center_size(slot.center(), Vec2::splat(side));
+    if let Some((_, Some(texture))) = cover {
+        ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    } else {
+        ui.painter().rect_filled(rect, 4.0, Color32::from_gray(40));
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, empty, FontId::proportional(11.0), Color32::from_gray(110));
+    }
+}
+
+fn djay_running() -> bool {
+    std::process::Command::new("/usr/bin/pgrep").args(["-x", "djay Pro"]).output().is_ok_and(|o| o.status.success())
+}
+
+/// Asks djay to quit and waits (up to 20 s) until it has.
+fn quit_djay() -> Result<(), String> {
+    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", "quit app \"djay Pro\""]).status();
+    for _ in 0..80 {
+        if !djay_running() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err("djay Pro did not close, so nothing was installed. Close it and try again.".into())
+}
+
 fn empty_tracks() -> Vec<Track> {
-    (0..TRACKS)
-        .map(|_| Track { label: String::new(), category: "Melody".into(), slots: Default::default() })
-        .collect()
+    (0..TRACKS).map(|_| Track { label: String::new(), category: "Melody".into(), slots: Default::default() }).collect()
 }
 
 /// Folders dropped on the window import every audio file inside them.
 fn expand(path: PathBuf) -> Vec<PathBuf> {
     if path.is_dir() {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .flat_map(|e| expand(e.path()))
-            .collect();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&path).into_iter().flatten().flatten().flat_map(|e| expand(e.path())).collect();
         files.sort();
         files
-    } else if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_lowercase().as_str()))
-    {
+    } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_lowercase().as_str())) {
         vec![path]
     } else {
         Vec::new()
@@ -949,11 +1052,7 @@ fn natural(name: &str) -> Vec<(String, u64)> {
 }
 
 fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        format!("{}…", text.chars().take(max - 1).collect::<String>())
-    }
+    if text.chars().count() <= max { text.to_string() } else { format!("{}…", text.chars().take(max - 1).collect::<String>()) }
 }
 
 /// Switches djay's Looper to the pack, the same way the S8 bridge does.
@@ -961,15 +1060,8 @@ fn activate(id: &str) -> String {
     let Some(home) = std::env::var_os("HOME") else { return "No home folder.".into() };
     let domain = PathBuf::from(home)
         .join("Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Preferences/com.algoriddim.djay-iphone-free");
-    match std::process::Command::new("/usr/bin/defaults")
-        .arg("write")
-        .arg(domain)
-        .arg("DJLooperPackIdentifier")
-        .arg(id)
-        .status()
-    {
+    match std::process::Command::new("/usr/bin/defaults").arg("write").arg(domain).arg("DJLooperPackIdentifier").arg(id).status() {
         Ok(status) if status.success() => format!("djay switched the Looper to {id}."),
         _ => "Could not switch the pack in djay.".into(),
     }
 }
-

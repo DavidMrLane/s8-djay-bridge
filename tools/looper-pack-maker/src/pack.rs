@@ -17,8 +17,7 @@ pub const TOLERANCE: f64 = 0.02;
 pub const CATEGORIES: [&str; 6] = ["Drums", "Percussion", "Bass", "Melody", "Vocals", "FX"];
 /// Marks packs made by this app, so only those can be deleted from it.
 const MARKER: &str = ".looper-pack-maker";
-const CONTENT_PACKS: &str =
-    "Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Application Support/djay Pro/Content Packs";
+const CONTENT_PACKS: &str = "Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Application Support/djay Pro/Content Packs";
 
 #[derive(Clone)]
 pub struct Loop {
@@ -174,8 +173,8 @@ pub fn classify(name: &str) -> (&'static str, &'static str) {
 /// Canonical left-to-right order of track labels, like djay's own packs.
 pub fn label_rank(label: &str) -> usize {
     const ORDER: [&str; 17] = [
-        "Kicks", "Claps", "Hats", "Percs", "Drums", "Bass", "Arp", "Lead", "Synth", "Keys", "Pad",
-        "Guitar", "Horns", "Loops", "Vocals", "Fx", "",
+        "Kicks", "Claps", "Hats", "Percs", "Drums", "Bass", "Arp", "Lead", "Synth", "Keys", "Pad", "Guitar", "Horns", "Loops", "Vocals",
+        "Fx", "",
     ];
     ORDER.iter().position(|l| *l == label).unwrap_or(ORDER.len())
 }
@@ -361,7 +360,11 @@ fn build_over(draft: &Draft, staging: &Path, backup: &Path, cover: &[u8]) -> Res
                 // A free slot plays one silent bar; the S8 shows it as "—".
                 None => {
                     let frames = bar_frames(1, draft.bpm);
-                    (Audio { samples: vec![0.0; frames * 2], ..Default::default() }, frames, format!("{} vacio {}", clean_file_name(&label), slot + 1))
+                    (
+                        Audio { samples: vec![0.0; frames * 2], ..Default::default() },
+                        frames,
+                        format!("{} vacio {}", clean_file_name(&label), slot + 1),
+                    )
                 }
             };
             // Your names must be unique too: they become file names when the pack is exported.
@@ -463,10 +466,7 @@ pub fn restore(target: &Installed, backups: &Path) -> Result<()> {
 
 /// Replaces `dir` with `staging` so djay never sees a half-written pack.
 fn swap(staging: &Path, dir: &Path) -> Result<()> {
-    let old = dir.with_file_name(format!(
-        ".{}.old",
-        dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
-    ));
+    let old = dir.with_file_name(format!(".{}.old", dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
     let _ = std::fs::remove_dir_all(&old);
     std::fs::rename(dir, &old).with_context(|| format!("could not replace {}", dir.display()))?;
     if let Err(e) = std::fs::rename(staging, dir) {
@@ -525,8 +525,8 @@ pub struct Installed {
 
 /// Loop names and files of an installed pack, by track, for listening to it.
 pub fn pack_loops(dir: &Path) -> Result<Vec<(String, Vec<(String, PathBuf)>)>> {
-    let index: Index = serde_json::from_slice(&std::fs::read(dir.join("index.json")).context("index.json is missing")?)
-        .context("invalid index.json")?;
+    let index: Index =
+        serde_json::from_slice(&std::fs::read(dir.join("index.json")).context("index.json is missing")?).context("invalid index.json")?;
     // For a pack with your loops, show your names next to the files djay plays.
     let id = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let custom: Option<Index> = backups_dir()
@@ -601,9 +601,7 @@ pub fn export_zip(dir: &Path, target: &Path, backups: &Path) -> Result<()> {
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     // A djay pack with your loops: export it under your names, so opening the zip gives
     // back your loops rather than djay's file names.
-    let custom: Option<Index> = std::fs::read(custom_names_file(backups, &id))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let custom: Option<Index> = std::fs::read(custom_names_file(backups, &id)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     if let Some(custom) = custom {
         let installed: Index = serde_json::from_slice(&std::fs::read(dir.join("index.json"))?)?;
         for (t, track) in custom.tracks.iter().enumerate() {
@@ -649,16 +647,15 @@ pub fn open_zip(source: &Path) -> Result<Opened> {
     let mut files = std::collections::HashMap::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let Some(name) = entry.enclosed_name().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        else {
+        let Some(name) = entry.enclosed_name().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) else {
             continue;
         };
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
         files.insert(name, bytes);
     }
-    let index: Index = serde_json::from_slice(files.get("index.json").context("the .zip has no index.json")?)
-        .context("invalid index.json")?;
+    let index: Index =
+        serde_json::from_slice(files.get("index.json").context("the .zip has no index.json")?).context("invalid index.json")?;
     let tmp = std::env::temp_dir().join("looper-pack-maker-open");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
@@ -722,7 +719,10 @@ mod tests {
         assert_eq!(name_bpm("bpm95_Drums"), Some(95.0));
         assert_eq!(name_bpm("Pad 2 Am"), None);
         assert_eq!(name_bpm("Loop 300bpm"), None);
-        let l = |name: &str, seconds: f64| Loop { name: name.into(), audio: Arc::new(Audio { samples: vec![0.0; (seconds * 44_100.0) as usize * 2], ..Default::default() }) };
+        let l = |name: &str, seconds: f64| Loop {
+            name: name.into(),
+            audio: Arc::new(Audio { samples: vec![0.0; (seconds * 44_100.0) as usize * 2], ..Default::default() }),
+        };
         // 3.75 s = 2 bars at 128.
         let loops = [l("a", 3.75), l("b 128bpm", 1.0), l("c", 7.5)];
         assert_eq!(loops[1].tempo(124.0), 128.0);
@@ -789,12 +789,18 @@ mod write_tests {
                 std::fs::write(pack_dir.join(format!("{name}.flac")), b"original kick").unwrap();
             }
         }
-        let target = Installed { id: "looper-pack-electro-swing-124".into(), name: "Electro Swing".into(), bpm: 124.0, dir: pack_dir.clone(), own: false, modified: false };
+        let target = Installed {
+            id: "looper-pack-electro-swing-124".into(),
+            name: "Electro Swing".into(),
+            bpm: 124.0,
+            dir: pack_dir.clone(),
+            own: false,
+            modified: false,
+        };
         let backups = root.join("originals");
 
-        let mut tracks: Vec<Track> = (0..TRACKS)
-            .map(|_| Track { label: "Kicks".into(), category: "Drums".into(), slots: Default::default() })
-            .collect();
+        let mut tracks: Vec<Track> =
+            (0..TRACKS).map(|_| Track { label: "Kicks".into(), category: "Drums".into(), slots: Default::default() }).collect();
         tracks[0].slots[0] = Some(Loop { name: "a".into(), audio: Arc::new(Audio { samples: tone(1.936), ..Default::default() }) });
         tracks[1].slots[2] = Some(Loop { name: "b".into(), audio: Arc::new(Audio { samples: tone(3.0), ..Default::default() }) });
         let draft = Draft { name: "Mi Pack".into(), author: "".into(), bpm: 124.0, stretch: false, image: None, tracks };
