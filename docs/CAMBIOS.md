@@ -11,13 +11,13 @@ Las capturas de las pantallas **no son montajes**. Salen del mismo código de di
 | Área | Antes | Después |
 |---|---|---|
 | Pantalla del deck | Datos en texto plano, cursor de reproducción en el centro | Tono y BPM en etiquetas de color, tiempo restante en rojo en los últimos 30 s, parte ya tocada más oscura, cursor más a la izquierda, nombres de cues |
-| Decks C/D | Sin waveform ni datos | Waveform, loop, beat grid, cues y nombre de la canción |
+| Decks C/D | Sin waveform ni datos | Waveform (la canción completa desde el archivo de audio cuando djay no la manda), loop, beat grid, cues, nombre y carátula |
 | Navegador | Navegación de v0.2.0 | La misma navegación, más carpetas azules, tocar Browse para abrir, y volver a pedir la lista cuando "Opening list…" tarda |
-| Looper | No existía | Modo Looper en los pads con pantallas, 3 páginas, colores de djay y faders con soft takeover |
-| Packs de Looper | Solo los de djay | Selector de packs con la perilla Browse y app **Looper Pack Maker** para cargar loops propios |
+| Looper | No existía | Modo Looper en los pads con pantallas, 3 páginas, colores de djay, imagen del pack y faders con soft takeover |
+| Packs de Looper | Solo los de djay | Selector de packs (con imágenes) en la perilla Browse y app **Looper Pack Maker**: loops propios **con sus nombres en djay** |
 | Overlays | Solo BPM y tono | También el loop al tocar la perilla, aunque no haya telemetría |
 | LEDs | FX Select apagado | FX Select tenue en reposo y a tope al presionar |
-| Herramientas | Terminal | **S8 Panel** (panel de control) y scripts `.command` |
+| Herramientas | Terminal | **S8 Panel**, un panel de control que corre los scripts dentro de su ventana |
 
 ---
 
@@ -37,12 +37,14 @@ Las capturas de las pantallas **no son montajes**. Salen del mismo código de di
 
 La telemetría SYSTEM ONE de djay solo cubre los decks A y B. Para los decks C y D, el bridge ahora lee el canal **PERFORMER LCD** y saca de él:
 
-- la waveform completa y la de detalle;
+- la waveform completa y la de detalle. djay muchas veces manda a C/D una waveform completa vacía o a medias; entonces el bridge usa el análisis de djay si lo puede leer, o **decodifica el archivo de audio de la canción** y dibuja la waveform completa en cuanto se carga (`file_waveform.rs`, menos de un segundo por canción). Las canciones de streaming (Apple Music, Spotify) no se pueden leer y se siguen dibujando mientras suenan;
 - el loop activo;
 - los hot cues con sus colores;
-- el beat grid, desde los análisis de djay (`beatgrid.rs`);
+- el beat grid, desde los análisis de djay (`beatgrid.rs`). djay 6 ahora guarda los análisis nuevos en otro formato binario que no se puede leer (`DJMD`), así que esto funciona con canciones analizadas antes de ese cambio;
 - el título y el artista, desde el historial de djay (`deck_history.rs`), porque ese canal no los envía;
 - la carátula de los tracks cargados desde djay, leída de la imagen que trae el archivo de audio (ID3 de MP3/AIFF/WAV, M4A, FLAC) cuando ya se sabe el título (`cover_art.rs`).
+
+![Deck C con la waveform completa sacada del archivo de audio](img/deck_cd_overview.png)
 
 ---
 
@@ -64,13 +66,14 @@ La navegación es la de v0.2.0, con la selección directa de playlists y los sal
 ![Pantalla del Looper](img/looper.png)
 
 - Cada pantalla muestra 4 pistas. Cada pista tiene su barra de volumen y sus 6 loops, con los colores de djay.
-- **3 páginas**, dos filas de loops por página. La banda blanca marca las filas que controlan los pads.
+- Arriba se ve la **imagen del pack** y su nombre; si lo llenaste con Looper Pack Maker, primero tu nombre y después el de djay ("Merengue Groove · EDM Vol. 1").
+- **3 páginas**, dos filas de loops por página. Un **marco blanco** en cada columna marca los dos loops que controlan los pads.
 - **Faders con soft takeover.** La marca blanca es la posición física del fader cuando todavía no alcanzó el volumen actual, así el volumen no salta.
-- Si el pack se reemplazó con Looper Pack Maker, cada loop se ve como **"nombre de djay: nombre propio"**.
+- Los nombres de los loops son los mismos que muestra djay. Los pads libres dicen **"—"**.
 
 ![Selector de packs](img/looper_selector.png)
 
-En modo Looper, la perilla **Browse** abre el selector de packs. Al presionarla, el pack se carga en djay.
+En modo Looper, la perilla **Browse** abre el selector de packs, con la imagen de cada uno. Al presionarla, el pack se carga en djay.
 
 ---
 
@@ -84,23 +87,28 @@ Tocar la perilla de **Loop** muestra el largo del loop, también en los decks C/
 
 ## 5. Looper Pack Maker (app nueva)
 
+![Looper Pack Maker](img/looper_pack_maker.png)
+
 djay ignora las carpetas de packs nuevas, pero sí toca los archivos de audio que haya dentro de un pack que ya conoce. La app aprovecha eso: **reemplaza los loops de un pack existente** y guarda una copia del original.
 
 ```mermaid
 flowchart LR
     A[Loops propios<br/>WAV / MP3 / FLAC] --> B[Ubicación automática<br/>por nombre de archivo]
-    B --> C{¿Tempo dentro<br/>del 2 % del pack?}
-    C -- no --> D[Marca 'Está a X BPM'<br/>y lo excluye]
-    C -- sí --> E[Recorta a 1, 2, 4, 8 o 16 compases<br/>FLAC 44.1 kHz 16 bit]
-    E --> F[Respalda el pack original]
-    F --> G[Instala sobre el pack de djay]
-    G --> H[Se ve en el S8 como<br/>'djay: propio']
+    B --> C[Les cambias el nombre<br/>si quieres]
+    C --> D[Se estiran al tempo del pack<br/>sin cambiar el tono]
+    D --> E[FLAC 44.1 kHz 16 bit<br/>de 1 a 16 compases]
+    E --> F[Respalda el pack<br/>y la biblioteca de djay]
+    F --> G[Instala sobre el pack de djay<br/>y renombra los loops en djay]
+    G --> H[djay y el S8<br/>muestran tus nombres]
 ```
 
-- Cuadrícula de 8 pistas × 6 loops, con vista previa (barra espaciadora o doble clic).
-- El BPM queda fijo al del pack destino (djay guarda el tempo de cada pack en su propia base de datos). Los loops a otro tempo se estiran a ese tempo sin cambiar el tono; el tempo se lee de la etiqueta BPM del archivo, de su nombre ("128bpm") o de su largo.
+- Cuadrícula de 8 pistas × 6 loops, con vista previa (barra espaciadora o doble clic). Al pasar el cursor por un loop aparece una X para quitarlo; al seleccionarlo le puedes **cambiar el nombre**.
+- El BPM queda fijo al del pack destino. Los loops a otro tempo se **estiran** a ese tempo (WSOLA) sin cambiar el tono; el tempo se lee de la etiqueta BPM del archivo, de su nombre ("128bpm") o de su largo.
+- **Tus nombres en djay.** djay saca el nombre de cada loop de su base de datos (`MediaLibrary.db`, una YapDatabase), no del `index.json` del pack. **Install in djay** cierra djay, respalda la base de datos, renombra los registros de los loops y vuelve a abrir djay (`djaydb.rs`). Los registros son bloques "TSAF" en los que el valor de bpm después de `contentPackUUID` tiene que empezar en una posición múltiplo de 4, así que se rehace el relleno de ceros para cada nombre nuevo; sin eso djay descarta el loop. **Restore** devuelve los nombres de djay.
+- Los pads libres tocan un compás de silencio y dicen "—".
+- Imagen propia para el pack, que se ve en djay y en el S8.
 - Botones para escuchar el pack destino, restaurar el original, borrar packs propios y exportar o importar en ZIP.
-- La lista de destino también muestra el resto del catálogo de Looper de djay (leído de la caché de djay), marcado gratis o de suscripción, para saber cuáles bajar primero en djay.
+- La lista de destino también muestra el resto del catálogo de Looper de djay (leído de la caché de djay), para saber cuáles bajar primero en djay.
 
 ---
 
@@ -114,7 +122,7 @@ Panel para no usar la Terminal:
 - abrir djay con el bridge, o cerrar el bridge;
 - abrir o recompilar Looper Pack Maker;
 - todos los scripts `.command` de la carpeta (se agregan solos);
-- ver el registro del navegador y abrir la carpeta del bridge.
+- los scripts **corren dentro del panel**: una pestaña por script con lo que va diciendo, Detener (como Control+C) y Copiar. Cada script corre en su propio grupo de procesos y guarda su salida en `logs/`, así que cerrar el panel no detiene el bridge. Solo un script que pide la contraseña de la Mac se abre en Terminal.
 
 ---
 
@@ -131,6 +139,10 @@ Panel para no usar la Terminal:
 - **Nombres de efectos:** djay no los envía por SYSTEM ONE ni por PERFORMER. También se probó la salida `beatFxDisplayIndex` del mapeo del DDJ-GRV6, y djay no la actualiza al cambiar de efecto.
 - **Packs de Looper nuevos:** djay solo carga los packs de su catálogo. Por eso Looper Pack Maker reemplaza packs existentes en vez de crear packs nuevos.
 - **Telemetría SYSTEM ONE:** cubre solo los decks A y B. Los decks C y D dependen del canal PERFORMER.
+- **Avisos de djay:** djay no manda nada por SYSTEM ONE ni por PERFORMER cuando muestra un aviso (comprobado con el registro de macOS en el momento en que se abrió uno), así que no se pueden mostrar en el S8 desde MIDI.
+- **Análisis de djay 6:** los análisis nuevos usan un formato binario que no se puede leer (`DJMD`), así que el beat grid de C/D solo sale de análisis viejos, y la waveform completa de C/D se saca del archivo de audio.
+- **Nombre del pack en djay:** solo se renombran los loops; el registro del pack es más complejo y no se toca.
+- **Al arrancar el bridge** djay puede descargar los decks o cambiar la salida de audio, como advierte el README de v0.2.0.
 
 ---
 
@@ -148,11 +160,13 @@ Panel para no usar la Terminal:
 | `src/controller.rs` | `PadMode::Looper` (S8: Freeze; Shift + Freeze sigue siendo el Slicer) |
 | `src/performer.rs` | decks C/D: loop, hot cues, beat grid, datos de la canción, filas del navegador, tiles de 1000 ms de djay 6 |
 | `src/midi.rs`, `src/telemetry.rs` | feedback del Looper, nombres de cues |
-| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs`, `src/cover_art.rs` | nuevos: grids de los análisis de djay, packs del Looper, historial, carátula embebida |
+| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs`, `src/cover_art.rs` | nuevos: grids y waveforms de los análisis de djay, packs del Looper con sus imágenes, historial, carátula embebida |
+| `src/file_waveform.rs` | nuevo: waveform completa de C/D decodificada del archivo de audio (symphonia) |
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controles y +56 salidas para el Looper de djay (canal MIDI 5); no se quitó nada |
-| `tools/looper-pack-maker/`, `tools/s8-panel/` | apps nuevas |
+| `tools/looper-pack-maker/` | app nueva; `src/djaydb.rs` renombra los loops en la biblioteca de djay |
+| `tools/s8-panel/` | panel de control nuevo |
 
-Pasan las 80 pruebas automáticas, incluidas las nuevas del Looper y de la carátula.
+Pasan las 83 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
 
 ### Cómo se generaron las capturas
 

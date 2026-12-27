@@ -55,6 +55,13 @@ pub(super) fn draw_looper(
     );
     let first_loop = 1 + 2 * page;
     text(canvas, "LOOPER", 16.0, 28.0, 20.0, Color::WHITE);
+    let info = format!(
+        "Page {}/{LOOPER_PAGES} · {first_loop}–{}",
+        page + 1,
+        first_loop + 1
+    );
+    let info_font = font(15.0);
+    let (info_width, _) = info_font.measure_str(&info, None);
     if let Some(pack) = pack {
         // The pack's picture, then its name.
         let mut name_x = 106.0;
@@ -66,8 +73,9 @@ pub(super) fn draw_looper(
             canvas.restore();
             name_x = 142.0;
         }
-        let name_font = font(16.0);
-        let name = fit_text(&name_font, &pack.name, SCREEN_W - 200.0 - name_x);
+        // The name gets the room up to the page number.
+        let name_font = font(15.0);
+        let name = fit_text(&name_font, &pack.name, SCREEN_W - 28.0 - info_width - name_x);
         canvas.draw_str(
             &name,
             (name_x, 28.0),
@@ -75,13 +83,6 @@ pub(super) fn draw_looper(
             &paint(Color::from_rgb(170, 178, 186)),
         );
     }
-    let info = format!(
-        "Page {}/{LOOPER_PAGES} · {first_loop}–{}",
-        page + 1,
-        first_loop + 1
-    );
-    let info_font = font(15.0);
-    let (info_width, _) = info_font.measure_str(&info, None);
     canvas.draw_str(
         &info,
         (SCREEN_W - 16.0 - info_width, 28.0),

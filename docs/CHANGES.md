@@ -11,13 +11,13 @@ The screen images are **not mock-ups**. They come from the bridge's own drawing 
 | Area | Before | After |
 |---|---|---|
 | Deck screen | Plain-text stats, playhead centered | Key and BPM in coloured tags, red countdown for the last 30 s, played part dimmed, playhead moved left, cue names |
-| Decks C/D | No waveform or track data | Waveform, loop, beat grid, cues and track title |
+| Decks C/D | No waveform or track data | Waveform (whole track from the audio file when djay sends none), loop, beat grid, cues, title and cover art |
 | Browser | v0.2.0 navigation | Same navigation, plus blue folder icons, touch Browse to open, and a re-ask when "Opening list…" waits too long |
-| Looper | Not available | Looper pad mode with its own screens, 3 pages, djay colours, faders with soft takeover |
-| Looper packs | djay's packs only | Pack picker on the Browse knob, plus the **Looper Pack Maker** app for custom loops |
+| Looper | Not available | Looper pad mode with its own screens, 3 pages, djay colours, pack picture, faders with soft takeover |
+| Looper packs | djay's packs only | Pack picker (with pictures) on the Browse knob, plus the **Looper Pack Maker** app: custom loops **with their own names in djay** |
 | Overlays | BPM and key only | Loop length when touching the Loop knob, even without telemetry |
 | LEDs | FX Select dark | FX Select dim at rest, full while pressed |
-| Tools | Terminal only | **S8 Panel** control app and `.command` scripts |
+| Tools | Terminal only | **S8 Panel** control app that runs the scripts inside its window |
 
 ---
 
@@ -37,12 +37,14 @@ The screen images are **not mock-ups**. They come from the bridge's own drawing 
 
 SYSTEM ONE telemetry only covers decks A and B. For decks C and D, the bridge now reads the **PERFORMER LCD** feed and gets:
 
-- the overview and detail waveforms;
+- the overview and detail waveforms. djay often sends C/D a blank or partial overview; the bridge then uses djay's analysis file if it can read it, or **decodes the track's audio file** and draws the whole overview as soon as the track loads (`file_waveform.rs`, under a second for a full track). Streamed tracks (Apple Music, Spotify) can't be read and keep filling in as they play;
 - the engaged loop;
 - hot cues with their colours;
-- the beat grid, from djay's analysis files (`beatgrid.rs`);
+- the beat grid, from djay's analysis files (`beatgrid.rs`). djay 6 now writes new analyses in a different, unreadable binary format (`DJMD`), so this works for tracks analysed before that change;
 - title and artist, from djay's play history (`deck_history.rs`), because that feed sends no title;
 - cover art for tracks loaded in djay itself, read from the picture embedded in the audio file (MP3/AIFF/WAV ID3, M4A, FLAC) once the title is known (`cover_art.rs`).
+
+![Deck C with the whole-track overview from the audio file](img/deck_cd_overview.png)
 
 ---
 
@@ -66,13 +68,14 @@ Navigation keeps v0.2.0's own logic, including direct playlist selection and Shi
 ![Looper screen](img/looper_en.png)
 
 - Each screen shows 4 tracks, each with a volume bar and its 6 loops, in djay's colours.
-- **3 pages** with two loop rows each. The white band marks the rows the pads control.
+- The header shows the **pack's picture** and its name; for a pack filled with Looper Pack Maker, your name first, then djay's ("Merengue Groove · EDM Vol. 1").
+- **3 pages** with two loop rows each. A **white frame** in every column marks the two loops the pads control.
 - **Faders with soft takeover.** The white mark is the physical fader position while it has not yet caught up with the current volume, so the volume never jumps.
-- For a pack replaced with Looper Pack Maker, each loop reads **"djay name: custom name"**.
+- Loop names are the ones djay shows. Free pads read **"—"**.
 
 ![Pack picker](img/looper_picker_en.png)
 
-In Looper mode, the **Browse** knob opens the pack picker. Pressing it loads the pack in djay.
+In Looper mode, the **Browse** knob opens the pack picker, with each pack's picture. Pressing it loads the pack in djay.
 
 ---
 
@@ -86,23 +89,28 @@ Touching the **Loop** knob shows the loop length, on decks C/D too. With no tele
 
 ## 5. Looper Pack Maker (new app)
 
+![Looper Pack Maker](img/looper_pack_maker.png)
+
 djay ignores new pack folders, but it plays the audio files inside a pack it already knows. The app uses that: it **replaces the loops of an existing pack** and keeps a backup of the original.
 
 ```mermaid
 flowchart LR
     A[Custom loops<br/>WAV / MP3 / FLAC] --> B[Auto-placement<br/>by file name]
-    B --> C{Tempo within<br/>2 % of the pack?}
-    C -- no --> D[Flags 'X BPM off'<br/>and leaves it out]
-    C -- yes --> E[Trims to 1, 2, 4, 8 or 16 bars<br/>FLAC 44.1 kHz 16-bit]
-    E --> F[Backs up the original pack]
-    F --> G[Installs over the djay pack]
-    G --> H[Shown on the S8 as<br/>'djay: custom']
+    B --> C[Rename them<br/>if you like]
+    C --> D[Stretch to the pack tempo<br/>pitch kept]
+    D --> E[FLAC 44.1 kHz 16-bit<br/>1 to 16 bars]
+    E --> F[Back up the pack<br/>and djay's library]
+    F --> G[Install over the djay pack<br/>and rename the loops in djay]
+    G --> H[djay and the S8<br/>show your names]
 ```
 
-- 8 tracks × 6 loops grid with preview (Space or double-click).
-- BPM is locked to the target pack (djay keeps each pack's tempo in its own database). Loops at another tempo are stretched to it, keeping their pitch; the tempo comes from the file's BPM tag, its name ("128bpm") or its length.
+- 8 tracks × 6 loops grid with preview (Space or double-click). Hover a loop to remove it; select it to **rename** it.
+- BPM is locked to the target pack. Loops at another tempo are **stretched** to it (WSOLA, pitch kept); the tempo comes from the file's BPM tag, its name ("128bpm") or its length.
+- **Your loop names in djay.** djay takes each loop's name from its library database (`MediaLibrary.db`, a YapDatabase), not from the pack's `index.json`. **Install in djay** closes djay, backs up the database, renames the pack's loop records and reopens djay (`djaydb.rs`). The records are "TSAF" blobs in which the bpm value after `contentPackUUID` must start at a 4-byte boundary, so the zero padding before it is redone for each new name; without it djay drops the loop. **Restore** puts djay's names back.
+- Free pads play one silent bar and show "—".
+- Your own picture for the pack, shown in djay and on the S8.
 - Buttons to listen to the target pack, restore the original, delete custom packs, and export or import as ZIP.
-- The target list also shows the rest of djay's Looper catalogue (read from djay's own cache), marked free or subscription, so you can see which packs to download in djay first.
+- The target list also shows the rest of djay's Looper catalogue (read from djay's own cache), so you can see which packs to download in djay first.
 
 ---
 
@@ -116,7 +124,7 @@ A small control panel so the Terminal isn't needed (UI in Spanish):
 - open djay with the bridge, or close the bridge;
 - open or rebuild Looper Pack Maker;
 - every `.command` script in the folder (new ones appear by themselves);
-- view the browser log and open the bridge folder.
+- the scripts **run inside the panel**: one tab per script with its output, Stop (like Control+C) and Copy. Each script runs in its own process group with its output in `logs/`, so closing the panel doesn't stop the bridge. Only a script that asks for the Mac's password opens in Terminal.
 
 ---
 
@@ -133,6 +141,10 @@ A small control panel so the Terminal isn't needed (UI in Spanish):
 - **Effect names:** djay sends none over SYSTEM ONE or PERFORMER. The DDJ-GRV6 mapping output `beatFxDisplayIndex` was also tried, and djay does not update it when the effect changes.
 - **New Looper packs:** djay only loads packs from its catalogue. That is why Looper Pack Maker replaces existing packs instead of creating new ones.
 - **SYSTEM ONE telemetry:** covers decks A and B only. Decks C and D rely on the PERFORMER feed.
+- **djay alerts:** djay sends nothing over SYSTEM ONE or PERFORMER when it shows an alert (checked against the macOS log at the moment an alert opened), so they can't be shown on the S8 from MIDI.
+- **djay 6 analysis files:** new analyses use an unreadable binary format (`DJMD`), so beat grids for C/D come only from older analyses, and the C/D overview falls back to the audio file.
+- **Looper pack names:** only the loop names are renamed in djay; the pack's own record is more complex and is left untouched.
+- **Starting the bridge** can unload decks or change djay's audio routing, as v0.2.0's README warns.
 
 ---
 
@@ -150,11 +162,13 @@ A small control panel so the Terminal isn't needed (UI in Spanish):
 | `src/controller.rs` | `PadMode::Looper` (S8: Freeze; Shift + Freeze keeps the Slicer) |
 | `src/performer.rs` | decks C/D: loop, hot cues, beat grid, track info, browse rows, djay 6's 1000 ms tiles |
 | `src/midi.rs`, `src/telemetry.rs` | Looper feedback, cue names |
-| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs`, `src/cover_art.rs` | new: djay analysis grids, Looper packs, play history, embedded cover art |
+| `src/beatgrid.rs`, `src/looper_pack.rs`, `src/deck_history.rs`, `src/cover_art.rs` | new: djay analysis grids and overviews, Looper packs and pictures, play history, embedded cover art |
+| `src/file_waveform.rs` | new: decks C/D whole-track overview decoded from the audio file (symphonia) |
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controls and +56 outputs for djay's Looper (MIDI channel 5); nothing removed |
-| `tools/looper-pack-maker/`, `tools/s8-panel/` | new companion apps |
+| `tools/looper-pack-maker/` | new companion app; `src/djaydb.rs` renames loops in djay's library |
+| `tools/s8-panel/` | new control panel |
 
-All 80 tests pass, including new Looper and cover-art tests.
+All 83 bridge tests and 12 Looper Pack Maker tests pass, including tests for the djay record padding against real djay records.
 
 ### How the screen images were made
 
