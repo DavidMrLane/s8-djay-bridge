@@ -1002,18 +1002,8 @@ impl eframe::App for App {
                                     if self.image.is_some() && ui.button("Use djay's").clicked() {
                                         self.image = None;
                                     }
-                                    // The default action at the right, like a dialog's default button.
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let install = egui::Button::new(egui::RichText::new("Install in djay").strong().color(Color32::WHITE))
-                                            .fill(theme::ACCENT);
-                                        if ui.add_enabled_ui(!self.busy, |ui| ui.add_sized([128.0, ROW], install)).inner.clicked() {
-                                            self.install();
-                                        }
-                                        let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                            ui.add(egui::Label::new(egui::RichText::new(image.unwrap_or_else(|| "djay's picture".into())).small().color(theme::SECONDARY)).truncate());
-                                        });
-                                    });
+                                    let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+                                    ui.add(egui::Label::new(egui::RichText::new(image.unwrap_or_else(|| "djay's picture".into())).small().color(theme::SECONDARY)).truncate());
                                 });
                             });
                             cover(ui, 118.0, &self.own_cover, "No image");
@@ -1064,6 +1054,14 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new("Select a loop to rename it, play it (Space) or remove it (Delete)").color(theme::SECONDARY));
                         }
                     }
+                    // The default action at the bottom right, like a dialog's default button.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let install = egui::Button::new(egui::RichText::new("Install in djay").strong().color(Color32::WHITE))
+                            .fill(theme::ACCENT);
+                        if ui.add_enabled_ui(!self.busy, |ui| ui.add_sized([140.0, ROW], install)).inner.clicked() {
+                            self.install();
+                        }
+                    });
                 });
                 if !self.status.is_empty() {
                     ui.add_space(2.0);
