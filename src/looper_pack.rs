@@ -126,9 +126,10 @@ pub fn available_packs() -> Vec<PackEntry> {
             if let Ok(bytes) = std::fs::read(entry.path().join("index.json"))
                 && let Ok(index) = serde_json::from_slice::<Index>(&bytes)
             {
-                let name = match read_index(&original_index(&home, &id)) {
-                    Some(original) if original.name != index.name => {
-                        format!("{}: {}", original.name, index.name)
+                let name = match read_index(&custom_index(&home, &id)) {
+                    // A pack Looper Pack Maker filled: your name first, then djay's.
+                    Some(custom) if custom.name != index.name => {
+                        format!("{} · {}", custom.name, index.name)
                     }
                     _ => index.name,
                 };
@@ -304,7 +305,7 @@ fn load_pack(home: &Path, id: &str) -> Option<LooperPack> {
     let name = if index.name == original.name {
         index.name
     } else {
-        format!("{}: {}", original.name, index.name)
+        format!("{} · {}", index.name, original.name)
     };
     Some(LooperPack {
         id: id.to_string(),
