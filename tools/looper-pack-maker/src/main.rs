@@ -821,8 +821,7 @@ impl eframe::App for App {
                 // Columns 5–7: your pack's name, tempo and picture.
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.add_sized(size(2.0), egui::TextEdit::singleline(&mut self.name).hint_text("New pack name"));
-                        ui.add_sized(size(1.0), egui::TextEdit::singleline(&mut self.author).hint_text("Author"));
+                        ui.add_sized(size(3.0), egui::TextEdit::singleline(&mut self.name).hint_text("New pack name"));
                     });
                     ui.horizontal(|ui| {
                         let bpm = if target.is_some() { format!("{} BPM", self.bpm.round()) } else { "— BPM".into() };
