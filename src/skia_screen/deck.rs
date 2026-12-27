@@ -196,7 +196,12 @@ pub(super) fn draw_deck(
         );
     }
     if d.overview_waveform.is_none() && d.title.is_some() {
-        draw_performer_overview(canvas, performer, performer_palette, d.duration, accent);
+        // djay often sends C/D a blank or partial overview; its analysis file has the whole one.
+        let performer_has_overview = performer.overview.iter().any(|column| column.height != 0);
+        match grid.filter(|grid| !grid.overview.is_empty() && !performer_has_overview) {
+            Some(grid) => draw_analysis_overview(canvas, &grid.overview, accent),
+            None => draw_performer_overview(canvas, performer, performer_palette, d.duration, accent),
+        }
     }
     if ending && !blink_on {
         // Last 30 seconds: the whole overview blinks.

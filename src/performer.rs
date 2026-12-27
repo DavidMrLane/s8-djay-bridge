@@ -397,6 +397,7 @@ impl DeckDisplay {
                         beats,
                         first_downbeat: 0,
                         beats_per_bar: 4,
+                        overview: Vec::new(),
                     })
                 });
             }

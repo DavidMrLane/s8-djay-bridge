@@ -10,6 +10,27 @@ pub(super) fn performer_color(
     })
 }
 
+/// A whole-track overview from djay's analysis file: peaks in the deck colour, the average
+/// level brighter inside them.
+pub(super) fn draw_analysis_overview(canvas: &Canvas, columns: &[(u8, u8)], accent: Color) {
+    let tallest = columns.iter().map(|&(peak, _)| peak).max().unwrap_or(0).max(1);
+    let width = SCREEN_W / columns.len() as f32;
+    let soft = Color::from_argb(150, accent.r(), accent.g(), accent.b());
+    let core = Color::from_rgb(
+        ((u16::from(accent.r()) + 255) / 2) as u8,
+        ((u16::from(accent.g()) + 255) / 2) as u8,
+        ((u16::from(accent.b()) + 255) / 2) as u8,
+    );
+    for (x, &(peak, average)) in columns.iter().enumerate() {
+        for (level, color) in [(peak, soft), (average, core)] {
+            let h = f32::from(level) / f32::from(tallest) * OVERVIEW_HEIGHT;
+            if h > 0.0 {
+                fill_waveform(canvas, x as f32 * width, OVERVIEW_TOP + (OVERVIEW_HEIGHT - h) / 2.0, width, h, color);
+            }
+        }
+    }
+}
+
 pub(super) fn draw_performer_overview(
     canvas: &Canvas,
     deck: &performer::DeckDisplay,

@@ -24,6 +24,9 @@ pub struct Grid {
     pub beats: Vec<f32>,
     pub first_downbeat: usize,
     pub beats_per_bar: usize,
+    /// The whole-track waveform from djay's analysis (`waveInfoCompact`): per column, the peak
+    /// and the average level, 0–255. Empty when the file has none.
+    pub overview: Vec<(u8, u8)>,
 }
 
 impl Grid {
@@ -173,6 +176,22 @@ fn load(path: &Path, title: &str) -> Option<Grid> {
         return None;
     }
     let integer = |key: &str| tracker.get(key).and_then(|v| v.as_signed_integer());
+    let overview = value
+        .as_dictionary()
+        .and_then(|d| d.get("waveInfoCompact"))
+        .and_then(|v| v.as_dictionary())
+        .map(|wave| {
+            let samples = |key: &str| {
+                let mut bytes = Vec::new();
+                wave.get(key)
+                    .and_then(|v| v.as_data())
+                    .and_then(|data| ZlibDecoder::new(data).read_to_end(&mut bytes).ok())
+                    .map(|_| bytes)
+                    .unwrap_or_default()
+            };
+            overview_columns(&samples("compressedLowRateWaveSamplesMax"), &samples("compressedLowRateWaveSamples"))
+        })
+        .unwrap_or_default();
     Some(Grid {
         title: title.to_string(),
         beats,
@@ -180,5 +199,39 @@ fn load(path: &Path, title: &str) -> Option<Grid> {
         beats_per_bar: integer("timeSignatureIndex")
             .filter(|n| (2..=8).contains(n))
             .unwrap_or(4) as usize,
+        overview,
     })
+}
+
+/// Columns across the S8 screen: the loudest peak and average in each column's samples.
+pub const OVERVIEW_COLUMNS: usize = 480;
+
+fn overview_columns(peaks: &[u8], averages: &[u8]) -> Vec<(u8, u8)> {
+    if peaks.is_empty() || peaks.len() != averages.len() {
+        return Vec::new();
+    }
+    (0..OVERVIEW_COLUMNS)
+        .map(|x| {
+            let from = x * peaks.len() / OVERVIEW_COLUMNS;
+            let to = ((x + 1) * peaks.len() / OVERVIEW_COLUMNS).max(from + 1).min(peaks.len());
+            let peak = peaks[from..to].iter().copied().max().unwrap_or(0);
+            let average = averages[from..to].iter().copied().max().unwrap_or(0);
+            (peak, average)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    #[test]
+    fn columns_keep_the_loudest_samples() {
+        let peaks: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
+        let averages = vec![10u8; 4096];
+        let columns = overview_columns(&peaks, &averages);
+        assert_eq!(columns.len(), OVERVIEW_COLUMNS);
+        assert!(columns.iter().all(|&(peak, average)| peak >= 7 && average == 10));
+        assert!(overview_columns(&[], &[]).is_empty());
+    }
 }
