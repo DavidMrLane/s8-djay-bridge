@@ -612,52 +612,63 @@ impl App {
     fn packs_window(&mut self, ctx: &egui::Context) {
         let mut open = self.packs_open;
         let mut action: Option<(String, &'static str)> = None;
-        egui::Window::new("My packs").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            if self.packs.is_empty() {
-                ui.label("No downloaded Looper packs found.");
-            }
-            egui::Grid::new("packs").num_columns(6).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
-                ui.strong("Pack");
-                ui.strong("BPM");
-                ui.strong("Status");
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-                let size = [96.0, 24.0];
-                for p in &self.packs {
-                    ui.label(&p.name);
-                    ui.label(format!("{}", p.bpm.round()));
-                    ui.label(if p.own {
-                        "Separate folder (djay ignores it)"
-                    } else if p.modified {
-                        "With your loops"
-                    } else {
-                        "Original"
+        // Sized to the app window; the list scrolls when there are more packs than fit.
+        let screen = ctx.screen_rect();
+        let list_height = (screen.height() - 190.0).max(120.0);
+        egui::Window::new("My packs")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .max_height(screen.height() - 60.0)
+            .show(ctx, |ui| {
+                if self.packs.is_empty() {
+                    ui.label("No downloaded Looper packs found.");
+                }
+                egui::ScrollArea::vertical().max_height(list_height).auto_shrink([true, true]).show(ui, |ui| {
+                    egui::Grid::new("packs").num_columns(6).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                        ui.strong("Pack");
+                        ui.strong("BPM");
+                        ui.strong("Status");
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.end_row();
+                        let size = [96.0, 24.0];
+                        for p in &self.packs {
+                            ui.label(&p.name);
+                            ui.label(format!("{}", p.bpm.round()));
+                            ui.label(if p.own {
+                                "Separate folder (djay ignores it)"
+                            } else if p.modified {
+                                "With your loops"
+                            } else {
+                                "Original"
+                            });
+                            if ui.add_enabled_ui(!p.own, |ui| ui.add_sized(size, egui::Button::new("Activate"))).inner.clicked() {
+                                action = Some((p.id.clone(), "activate"));
+                            }
+                            if ui.add_sized(size, egui::Button::new("Export…")).clicked() {
+                                action = Some((p.id.clone(), "export"));
+                            }
+                            let confirming = self.confirm_delete.as_deref() == Some(p.id.as_str());
+                            let (label, enabled, what) = if p.own {
+                                (if confirming { "Sure?" } else { "Delete" }, true, if confirming { "delete" } else { "confirm" })
+                            } else {
+                                (if confirming { "Sure?" } else { "Restore" }, p.modified, if confirming { "restore" } else { "confirm" })
+                            };
+                            if ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, egui::Button::new(label))).inner.clicked() {
+                                action = Some((p.id.clone(), what));
+                            }
+                            ui.end_row();
+                        }
                     });
-                    if ui.add_enabled_ui(!p.own, |ui| ui.add_sized(size, egui::Button::new("Activate"))).inner.clicked() {
-                        action = Some((p.id.clone(), "activate"));
-                    }
-                    if ui.add_sized(size, egui::Button::new("Export…")).clicked() {
-                        action = Some((p.id.clone(), "export"));
-                    }
-                    let confirming = self.confirm_delete.as_deref() == Some(p.id.as_str());
-                    let (label, enabled, what) = if p.own {
-                        (if confirming { "Sure?" } else { "Delete" }, true, if confirming { "delete" } else { "confirm" })
-                    } else {
-                        (if confirming { "Sure?" } else { "Restore" }, p.modified, if confirming { "restore" } else { "confirm" })
-                    };
-                    if ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, egui::Button::new(label))).inner.clicked() {
-                        action = Some((p.id.clone(), what));
-                    }
-                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                if ui.add_sized([120.0, 24.0], egui::Button::new("Refresh list")).clicked() {
+                    action = Some((String::new(), "refresh"));
                 }
             });
-            ui.add_space(8.0);
-            if ui.add_sized([120.0, 24.0], egui::Button::new("Refresh list")).clicked() {
-                action = Some((String::new(), "refresh"));
-            }
-        });
         self.packs_open = open;
         let Some((id, what)) = action else { return };
         if what == "refresh" {
