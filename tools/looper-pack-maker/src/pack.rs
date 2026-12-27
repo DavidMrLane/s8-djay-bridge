@@ -148,9 +148,73 @@ pub struct Draft {
     pub tracks: Vec<Track>,
 }
 
+const DJAY_CACHE: &str =
+    "Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Caches/com.algoriddim.djay-iphone-free/fsCachedData";
+
 pub fn content_packs_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("no hay carpeta de usuario")?;
     Ok(PathBuf::from(home).join(CONTENT_PACKS))
+}
+
+/// A Looper pack in djay's online catalogue, as djay last cached it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPack {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub bpm: f64,
+    /// "free" or "subscription".
+    #[serde(default)]
+    pub access: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+impl CatalogPack {
+    pub fn is_free(&self) -> bool {
+        self.access == "free"
+    }
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    packs: Vec<serde_json::Value>,
+}
+
+/// Looper packs from a djay catalogue JSON (other pack types are skipped).
+pub fn parse_catalog(bytes: &[u8]) -> Option<Vec<CatalogPack>> {
+    let catalog: Catalog = serde_json::from_slice(bytes).ok()?;
+    let packs: Vec<CatalogPack> = catalog
+        .packs
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<CatalogPack>(value).ok())
+        .filter(|pack| pack.kind == "looperPack")
+        .collect();
+    (!packs.is_empty()).then_some(packs)
+}
+
+/// djay keeps its downloaded content catalogue in its URL cache. This reads it (never writes)
+/// so the app can show every Looper pack, including the ones not downloaded yet.
+pub fn read_catalog() -> Vec<CatalogPack> {
+    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+    let dir = PathBuf::from(home).join(DJAY_CACHE);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut best: Option<(std::time::SystemTime, Vec<CatalogPack>)> = None;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        // The catalogue is a few tens of KB; skip anything large (cached images, audio).
+        if !meta.is_file() || meta.len() > 2_000_000 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        let Some(packs) = parse_catalog(&bytes) else { continue };
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(time, _)| modified > *time) {
+            best = Some((modified, packs));
+        }
+    }
+    best.map(|(_, packs)| packs).unwrap_or_default()
 }
 
 pub struct Summary {
@@ -474,6 +538,20 @@ mod tests {
         assert_eq!(bar_frames(4, 124.0), 341_419);
         // 4 bars at 118 BPM is 8.136 s; in a 124 BPM pack it shows as ~118 BPM.
         assert!((loop_bpm(8.136, 124.0) - 118.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn reads_only_looper_packs_from_the_catalog() {
+        let json = br#"{"packs":[
+            {"access":"free","name":"Deep House","summary":"Loopmasters","bpm":124,"id":"looper-pack-deeper-house-124","type":"looperPack"},
+            {"access":"subscription","name":"Trance","bpm":135,"id":"looper-pack-a-w-trance-launch-bounces-135","type":"looperPack"},
+            {"access":"free","name":"Essentials","id":"sampler-pack-essentials","type":"samplerPack"},
+            {"name":"Lights","id":"visualizer-pack-lights","type":"visualizerPack"}]}"#;
+        let packs = parse_catalog(json).unwrap();
+        assert_eq!(packs.len(), 2);
+        assert!(packs[0].is_free());
+        assert_eq!(packs[1].bpm, 135.0);
+        assert!(parse_catalog(b"{\"other\":1}").is_none());
     }
 
     #[test]

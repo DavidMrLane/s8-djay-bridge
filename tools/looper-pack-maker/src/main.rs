@@ -90,6 +90,8 @@ struct App {
     jobs_rx: mpsc::Receiver<Job>,
     packs_open: bool,
     packs: Vec<pack::Installed>,
+    /// Every Looper pack in djay's catalogue, downloaded or not.
+    catalog: Vec<pack::CatalogPack>,
     /// The djay pack whose loops get replaced.
     target: Option<String>,
     confirm_delete: Option<String>,
@@ -123,6 +125,7 @@ impl App {
             jobs_rx,
             packs_open: false,
             packs: Vec::new(),
+            catalog: Vec::new(),
             target: None,
             confirm_delete: None,
             viewing: None,
@@ -430,6 +433,7 @@ impl App {
     }
 
     fn refresh_packs(&mut self) {
+        self.catalog = pack::read_catalog();
         match pack::list_installed() {
             Ok(packs) => self.packs = packs,
             Err(e) => self.status = format!("{e:#}. Si macOS lo bloquea, dale a esta app «Acceso total al disco»."),
@@ -673,12 +677,30 @@ impl eframe::App for App {
                     .unwrap_or_else(|| "Elegir…".into());
                 egui::ComboBox::from_id_salt("target").width(170.0).selected_text(current).show_ui(ui, |ui| {
                     for (id, name, bpm) in &targets {
-                        if ui.selectable_label(self.target.as_ref() == Some(id), format!("{name} · {bpm} BPM")).clicked() {
+                        let modified = self.packs.iter().any(|p| &p.id == id && p.modified);
+                        let label = if modified { format!("{name} · {bpm} BPM · cambiado") } else { format!("{name} · {bpm} BPM") };
+                        if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
                             self.target = Some(id.clone());
                             self.bpm = *bpm;
                         }
                     }
+                    // The rest of djay's catalogue: shown so you know what exists. djay only plays
+                    // packs it has installed, so these have to be downloaded in djay first.
+                    let missing: Vec<&pack::CatalogPack> =
+                        self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
+                    if !missing.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Sin bajar · bájalos en djay para usarlos").small().weak());
+                        for c in missing {
+                            let access = if c.is_free() { "gratis" } else { "suscripción" };
+                            ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
+                        }
+                    }
                 });
+                if !self.catalog.is_empty() {
+                    let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
+                    ui.label(egui::RichText::new(format!("{installed} de {} bajados", self.catalog.len())).small().weak());
+                }
                 if ui.add_enabled_ui(self.target.is_some(), |ui| ui.add_sized([90.0, 24.0], egui::Button::new("Escuchar…"))).inner.clicked()
                     && let Some(id) = self.target.clone()
                 {
