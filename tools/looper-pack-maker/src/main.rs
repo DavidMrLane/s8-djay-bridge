@@ -270,6 +270,13 @@ impl App {
         }
     }
 
+    fn get_mut(&mut self, place: Place) -> Option<&mut Loop> {
+        match place {
+            Place::Grid(t, s) => self.tracks[t].slots[s].as_mut(),
+            Place::Tray(i) => self.tray.get_mut(i),
+        }
+    }
+
     fn take(&mut self, place: Place) -> Option<Loop> {
         match place {
             Place::Grid(t, s) => self.tracks[t].slots[s].take(),
@@ -289,7 +296,7 @@ impl App {
             for path in paths {
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let result = audio::decode(&path)
-                    .map(|audio| Loop { name: name.clone(), audio: Arc::new(audio) })
+                    .map(|audio| Loop::new(name.clone(), audio))
                     .map_err(|e| format!("{name}: {e}"));
                 let _ = tx.send(Job::Imported(result));
             }
@@ -1039,11 +1046,24 @@ impl eframe::App for App {
                     {
                         self.remove(*place);
                     }
-                    let info = match &selected {
-                        Some((_, name, seconds)) => format!("{name} · {seconds:.2} s"),
-                        None => "Select a loop to play it (Space) or remove it (Delete)".into(),
-                    };
-                    ui.label(egui::RichText::new(info).color(theme::SECONDARY));
+                    match &selected {
+                        // The selected loop's name, editable: it is what djay and the S8 show.
+                        Some((place, name, seconds)) => {
+                            ui.add_space(8.0);
+                            ui.label("Name");
+                            let mut edited = name.clone();
+                            let response = ui.add(egui::TextEdit::singleline(&mut edited).desired_width(260.0));
+                            if response.changed()
+                                && let Some(entry) = self.get_mut(*place)
+                            {
+                                entry.name = edited.replace(['/', ':'], "-");
+                            }
+                            ui.label(egui::RichText::new(format!("{seconds:.2} s")).color(theme::SECONDARY));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Select a loop to rename it, play it (Space) or remove it (Delete)").color(theme::SECONDARY));
+                        }
+                    }
                 });
                 if !self.status.is_empty() {
                     ui.add_space(2.0);

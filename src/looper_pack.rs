@@ -232,6 +232,8 @@ fn loop_names(index: &Index) -> Vec<Vec<String>> {
                         .file_name
                         .rsplit_once('.')
                         .map_or(sample.file_name.clone(), |(stem, _)| stem.to_string())
+                        // Looper Pack Maker makes free pads' names ("—") unique with invisible characters.
+                        .replace('\u{200B}', "")
                 })
                 .collect()
         })

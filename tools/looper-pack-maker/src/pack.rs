@@ -16,6 +16,8 @@ pub const BAR_CHOICES: [u32; 5] = [1, 2, 4, 8, 16];
 pub const TOLERANCE: f64 = 0.02;
 pub const CATEGORIES: [&str; 6] = ["Drums", "Percussion", "Bass", "Melody", "Vocals", "FX"];
 /// Marks packs made by this app, so only those can be deleted from it.
+/// What djay shows on a pad with no loop of yours.
+pub const EMPTY_NAME: &str = "—";
 const MARKER: &str = ".looper-pack-maker";
 const CONTENT_PACKS: &str = "Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Application Support/djay Pro/Content Packs";
 
@@ -121,6 +123,15 @@ impl Loop {
     /// nearest `reference`).
     pub fn tempo(&self, reference: f64) -> f64 {
         self.stated_tempo().unwrap_or_else(|| loop_bpm(self.seconds(), reference))
+    }
+
+    /// A loop as imported. A tempo written in its file name is kept with the audio, so
+    /// renaming the loop later doesn't change its tempo.
+    pub fn new(name: String, mut audio: Audio) -> Loop {
+        if audio.tag_bpm.is_none() {
+            audio.tag_bpm = name_bpm(&name);
+        }
+        Loop { name, audio: Arc::new(audio) }
     }
 
     /// The tempo written in the file's tags or name, if any.
@@ -528,9 +539,11 @@ fn file_names(index: &Path) -> Result<Vec<Vec<String>>> {
         .collect())
 }
 
-/// The names djay should show: yours, ending in djay's loop number ("Kick 1"); djay's own for
-/// free slots. A name that would repeat keeps djay's.
+/// The names djay should show: yours, ending in djay's loop number ("Kick 1"); a dash for
+/// free slots (made unique with invisible characters, since every file needs its own name).
+/// A name that would repeat keeps djay's.
 fn names_for_djay(original: &[Vec<String>], custom: &Index) -> Vec<Vec<String>> {
+    let mut free = 0;
     let mut out: Vec<Vec<String>> = original
         .iter()
         .enumerate()
@@ -543,7 +556,8 @@ fn names_for_djay(original: &[Vec<String>], custom: &Index) -> Vec<Vec<String>> 
                         return djay.clone();
                     };
                     if mine.contains(" vacio ") {
-                        return djay.clone();
+                        free += 1;
+                        return format!("{EMPTY_NAME}{}.flac", "\u{200B}".repeat(free - 1));
                     }
                     let stem = mine.trim_end_matches(".flac");
                     let number = djay.trim_end_matches(".flac").rsplit_once(' ').map(|(_, n)| n).filter(|n| n.chars().all(|c| c.is_ascii_digit()));
@@ -813,7 +827,7 @@ pub fn open_zip(source: &Path) -> Result<Opened> {
             if label.is_empty() {
                 label = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string();
             }
-            loops.push((slot.min(SLOTS - 1), Loop { name, audio: Arc::new(audio::decode(&path)?) }));
+            loops.push((slot.min(SLOTS - 1), Loop::new(name, audio::decode(&path)?)));
         }
         tracks.push((label, track.category.clone(), loops));
     }
@@ -849,6 +863,14 @@ mod tests {
         assert!(packs[0].is_free());
         assert_eq!(packs[1].bpm, 135.0);
         assert!(parse_catalog(b"{\"other\":1}").is_none());
+    }
+
+    #[test]
+    fn renaming_keeps_the_tempo_from_the_file_name() {
+        let audio = Audio { samples: vec![0.0; 44_100 * 2], ..Default::default() };
+        let mut l = Loop::new("Conga 135 BPM".into(), audio);
+        l.name = "Conga".into();
+        assert_eq!(l.stated_tempo(), Some(135.0));
     }
 
     #[test]
@@ -1033,7 +1055,8 @@ mod library_tests {
         let draft = Draft { name: "Mío".into(), author: "".into(), bpm: 120.0, stretch: false, image: None, tracks };
 
         let summary = install_over(&draft, &target, &backups, Some(&db)).unwrap();
-        assert_eq!(summary.renamed, Ok(1));
+        // Your loop and the 47 free pads ("—", made unique with invisible characters).
+        assert_eq!(summary.renamed, Ok(48));
         assert!(pack_dir.join("Güira 1.flac").exists());
         assert!(!pack_dir.join("T0 1.flac").exists());
         assert_eq!(file_names(&pack_dir.join("index.json")).unwrap()[0][0], "Güira 1.flac");
@@ -1046,10 +1069,12 @@ mod library_tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows[0], crate::djaydb::test_record("Güira 1.flac", id));
-        assert_eq!(rows[1], crate::djaydb::test_record(&name(0, 1), id));
+        assert_eq!(rows[1], crate::djaydb::test_record("—.flac", id));
+        assert_eq!(rows[2], crate::djaydb::test_record("—\u{200B}.flac", id));
+        assert!(pack_dir.join("—\u{200B}.flac").exists());
 
         // Installing again keeps the names; restoring needs djay closed and puts djay's back.
-        assert_eq!(install_over(&draft, &target, &backups, Some(&db)).unwrap().renamed, Ok(1));
+        assert_eq!(install_over(&draft, &target, &backups, Some(&db)).unwrap().renamed, Ok(48));
         assert!(restore(&target, &backups, None).is_err());
         restore(&target, &backups, Some(&db)).unwrap();
         assert!(pack_dir.join("T0 1.flac").exists());
