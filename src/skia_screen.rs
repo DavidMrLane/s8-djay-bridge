@@ -109,6 +109,8 @@ pub struct ScreenState {
     /// Looper packs on this Mac, and the highlighted one per side while the pack picker is open.
     pub looper_pack_list: Vec<PackEntry>,
     pub looper_pack_picker: [Option<usize>; 2],
+    /// Looper pack pictures, shrunk for the screen, by pack id.
+    looper_images: HashMap<String, Image>,
     /// Decks C/D beat grids from djay's analysis files.
     pub performer_grids: [Option<Arc<Grid>>; 4],
 }
@@ -161,6 +163,7 @@ impl Default for ScreenState {
             looper_ghosts: [None; 8],
             looper_pack_list: Vec::new(),
             looper_pack_picker: [None; 2],
+            looper_images: HashMap::new(),
             performer_grids: std::array::from_fn(|_| None),
         }
     }
@@ -204,6 +207,28 @@ impl ScreenState {
     /// Sets a deck's cover from an encoded picture (JPEG/PNG), e.g. one embedded in the file.
     pub fn set_deck_cover(&mut self, index: usize, bytes: &[u8]) {
         self.deck_covers[index] = Image::from_encoded(Data::new_copy(bytes));
+    }
+
+    /// Keeps a Looper pack's picture (JPEG/PNG), shrunk to the size the screens draw it.
+    pub fn set_looper_image(&mut self, id: &str, bytes: &[u8]) {
+        if self.looper_images.contains_key(id) {
+            return;
+        }
+        const SIZE: i32 = 64;
+        let Some(image) = Image::from_encoded(Data::new_copy(bytes)) else {
+            return;
+        };
+        let Ok(mut surface) = SkiaGpuContext::cpu().create_surface(SIZE, SIZE) else {
+            return;
+        };
+        surface.canvas().clear(Color::TRANSPARENT);
+        draw_cover(surface.canvas(), &image, Rect::from_wh(SIZE as f32, SIZE as f32));
+        self.looper_images.insert(id.to_string(), surface.image_snapshot());
+    }
+
+    /// Forgets a pack's picture, e.g. after Looper Pack Maker replaced it.
+    pub fn forget_looper_image(&mut self, id: &str) {
+        self.looper_images.remove(id);
     }
 
     pub fn browser_cover(&self, row: u32) -> Option<Image> {
@@ -712,6 +737,9 @@ impl ScreenState {
                     &self.looper_ghosts,
                     &self.looper_playing,
                     self.looper_pack.as_deref(),
+                    self.looper_pack
+                        .as_ref()
+                        .and_then(|pack| self.looper_images.get(&pack.id)),
                 );
                 if let Some(selected) = self.looper_pack_picker[i] {
                     draw_pack_picker(
@@ -719,6 +747,7 @@ impl ScreenState {
                         &self.looper_pack_list,
                         selected,
                         self.looper_pack.as_deref(),
+                        &self.looper_images,
                     );
                 }
             } else {

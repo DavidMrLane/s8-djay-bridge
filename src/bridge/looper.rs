@@ -214,6 +214,7 @@ impl Bridge {
             let last = self.ui.looper_pack_list.len().saturating_sub(1) as i64;
             let next = (selected as i64 + i64::from(delta.signum())).clamp(0, last);
             self.ui.looper_pack_picker[side] = Some(next as usize);
+            self.load_picker_images(next as usize);
         } else {
             self.ui.looper_pack_list = looper_pack::available_packs();
             let current = self.ui.looper_pack.as_ref().map(|pack| pack.id.clone());
@@ -224,9 +225,26 @@ impl Bridge {
                     .position(|pack| Some(&pack.id) == current.as_ref())
                     .unwrap_or(0),
             );
+            if let Some(selected) = self.ui.looper_pack_picker[side] {
+                self.load_picker_images(selected);
+            }
         }
         self.looper.picker_until[side] = Some(Instant::now() + LOOPER_PICKER_TIMEOUT);
         true
+    }
+
+    /// Pictures for the picker's highlighted pack and its neighbours (and the next ones,
+    /// so turning Browse doesn't wait for them).
+    fn load_picker_images(&mut self, selected: usize) {
+        let from = selected.saturating_sub(2);
+        let to = (selected + 3).min(self.ui.looper_pack_list.len());
+        let pictures: Vec<(String, Vec<u8>)> = self.ui.looper_pack_list[from..to]
+            .iter()
+            .filter_map(|pack| Some((pack.id.clone(), pack.image.clone()?)))
+            .collect();
+        for (id, bytes) in pictures {
+            self.ui.set_looper_image(&id, &bytes);
+        }
     }
 
     /// Browse pressed while the pack picker is open: load the highlighted pack.
@@ -290,6 +308,11 @@ impl Bridge {
     pub(super) fn tick_looper(&mut self) {
         while let Ok(pack) = self.looper.packs.try_recv() {
             let changed = self.ui.looper_pack.is_some();
+            // Looper Pack Maker may have given the pack a new picture.
+            self.ui.forget_looper_image(&pack.id);
+            if let Some(bytes) = &pack.image {
+                self.ui.set_looper_image(&pack.id, bytes);
+            }
             self.ui.looper_pack = Some(std::sync::Arc::new(pack));
             self.ui.looper_playing = [0; 8];
             if changed {

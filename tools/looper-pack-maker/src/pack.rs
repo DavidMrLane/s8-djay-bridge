@@ -301,6 +301,8 @@ pub struct Summary {
     /// Of those, how many were stretched to the pack tempo.
     pub stretched: usize,
     pub skipped: Vec<String>,
+    /// How many loops now show your name in djay, or why djay's library was left alone.
+    pub renamed: std::result::Result<usize, String>,
 }
 
 /// Where the untouched copy of each pack is kept before its loops are replaced.
@@ -329,7 +331,7 @@ fn build_over(draft: &Draft, staging: &Path, backup: &Path, cover: &[u8]) -> Res
             std::fs::copy(entry.path(), staging.join(&name))?;
         }
     }
-    let mut summary = Summary { included: 0, stretched: 0, skipped: Vec::new() };
+    let mut summary = Summary { included: 0, stretched: 0, skipped: Vec::new(), renamed: Ok(0) };
     let mut names = Vec::new();
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     let tracks = original.get_mut("tracks").and_then(|t| t.as_array_mut()).context("the backup's index.json has no tracks")?;
@@ -405,7 +407,9 @@ fn build_over(draft: &Draft, staging: &Path, backup: &Path, cover: &[u8]) -> Res
 
 /// djay only loads Looper packs it knows, so custom loops go inside one of the user's
 /// downloaded packs. The original is copied to `backups` first (once) so it can be restored.
-pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result<Summary> {
+/// With `library` (djay's database; djay must be closed) the loops are renamed there too, so
+/// djay shows your names; without it, or if that fails, they keep the names djay has now.
+pub fn install_over(draft: &Draft, target: &Installed, backups: &Path, library: Option<&Path>) -> Result<Summary> {
     if draft.name.trim().is_empty() {
         bail!("give the pack a name");
     }
@@ -431,13 +435,43 @@ pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result
     let staging = parent.join(format!(".{}.tmp", target.id));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).with_context(|| format!("could not write to {}", parent.display()))?;
-    let (summary, custom) = match build_over(draft, &staging, &backup, &cover) {
+    let (mut summary, custom) = match build_over(draft, &staging, &backup, &cover) {
         Ok(built) => built,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
     };
+    // The staged files carry djay's original names. Give them the names djay will look for:
+    // yours if djay's library could be renamed, otherwise whatever it has now.
+    let result = (|| -> Result<()> {
+        let original = file_names(&backup.join("index.json"))?;
+        let current = file_names(&target.dir.join("index.json")).unwrap_or_else(|_| original.clone());
+        let wanted = names_for_djay(&original, &custom);
+        let mut chosen = current.clone();
+        summary.renamed = match library {
+            None => Err("djay was open".into()),
+            Some(db) => {
+                let pairs = pairs(&current, &wanted);
+                match crate::djaydb::rename_loops(db, &target.id, &pairs, &library_backup_dir(backups)) {
+                    Ok(_) => {
+                        chosen = wanted.clone();
+                        Ok(pairs_count(&original, &wanted))
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                }
+            }
+        };
+        // An index laid out differently from djay's can't be matched slot by slot.
+        if chosen.len() != original.len() || chosen.iter().zip(&original).any(|(a, b)| a.len() != b.len()) {
+            chosen = original.clone();
+        }
+        set_file_names(&staging, &original, &chosen)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     // Your names go in first, so the bridge finds them when it sees the pack change.
     let names = custom_names_file(backups, &target.id);
     if let Some(dir) = names.parent() {
@@ -448,11 +482,19 @@ pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result
     Ok(summary)
 }
 
-/// Puts the backed-up original pack back.
-pub fn restore(target: &Installed, backups: &Path) -> Result<()> {
+/// Puts the backed-up original pack back, with djay's own names in its library.
+pub fn restore(target: &Installed, backups: &Path, library: Option<&Path>) -> Result<()> {
     let backup = backups.join(&target.id);
     if !backup.exists() {
         bail!("there is no backup of this pack");
+    }
+    let original = file_names(&backup.join("index.json"))?;
+    if let Ok(current) = file_names(&target.dir.join("index.json")) {
+        let pairs = pairs(&current, &original);
+        if !pairs.is_empty() {
+            let db = library.context("close djay first: its library still has your loop names")?;
+            crate::djaydb::rename_loops(db, &target.id, &pairs, &library_backup_dir(backups))?;
+        }
     }
     let parent = target.dir.parent().context("invalid packs folder")?;
     let staging = parent.join(format!(".{}.tmp", target.id));
@@ -461,6 +503,103 @@ pub fn restore(target: &Installed, backups: &Path) -> Result<()> {
     swap(&staging, &target.dir)?;
     std::fs::remove_dir_all(&backup)?;
     let _ = std::fs::remove_file(custom_names_file(backups, &target.id));
+    Ok(())
+}
+
+/// A new folder for a copy of djay's library, next to the pack backups.
+fn library_backup_dir(backups: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    backups.parent().unwrap_or(backups).join("djay-library-backups").join(stamp.to_string())
+}
+
+/// A pack's loop file names, by track.
+fn file_names(index: &Path) -> Result<Vec<Vec<String>>> {
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(index)?)?;
+    Ok(value["tracks"]
+        .as_array()
+        .context("index.json has no tracks")?
+        .iter()
+        .map(|t| {
+            t["samples"]
+                .as_array()
+                .map(|s| s.iter().map(|x| x["fileName"].as_str().unwrap_or_default().to_string()).collect())
+                .unwrap_or_default()
+        })
+        .collect())
+}
+
+/// The names djay should show: yours, ending in djay's loop number ("Kick 1"); djay's own for
+/// free slots. A name that would repeat keeps djay's.
+fn names_for_djay(original: &[Vec<String>], custom: &Index) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = original
+        .iter()
+        .enumerate()
+        .map(|(t, names)| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(s, djay)| {
+                    let Some(mine) = custom.tracks.get(t).and_then(|tr| tr.samples.get(s)).map(|m| m.file_name.as_str()) else {
+                        return djay.clone();
+                    };
+                    if mine.contains(" vacio ") {
+                        return djay.clone();
+                    }
+                    let stem = mine.trim_end_matches(".flac");
+                    let number = djay.trim_end_matches(".flac").rsplit_once(' ').map(|(_, n)| n).filter(|n| n.chars().all(|c| c.is_ascii_digit()));
+                    match number {
+                        Some(n) if !stem.ends_with(&format!(" {n}")) => format!("{stem} {n}.flac"),
+                        _ => format!("{stem}.flac"),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // A repeated name falls back to djay's.
+    let mut seen = std::collections::HashSet::new();
+    for (t, names) in out.iter_mut().enumerate() {
+        for (s, name) in names.iter_mut().enumerate() {
+            if !seen.insert(name.to_lowercase()) {
+                *name = original[t][s].clone();
+            }
+        }
+    }
+    out
+}
+
+fn pairs(from: &[Vec<String>], to: &[Vec<String>]) -> Vec<(String, String)> {
+    from.iter()
+        .zip(to)
+        .flat_map(|(a, b)| a.iter().zip(b))
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| (a.clone(), b.clone()))
+        .collect()
+}
+
+fn pairs_count(original: &[Vec<String>], wanted: &[Vec<String>]) -> usize {
+    pairs(original, wanted).len()
+}
+
+/// Renames the staged files from djay's original names to `names`, and the index to match.
+fn set_file_names(staging: &Path, original: &[Vec<String>], names: &[Vec<String>]) -> Result<()> {
+    let path = staging.join("index.json");
+    let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    // Two steps, through temporary names, so swapping names between loops can't clobber one.
+    let mut moves = Vec::new();
+    for (t, (from, to)) in original.iter().zip(names).enumerate() {
+        for (s, (a, b)) in from.iter().zip(to).enumerate() {
+            index["tracks"][t]["samples"][s]["fileName"] = serde_json::json!(b);
+            if a != b {
+                let tmp = format!(".rename-{t}-{s}.flac");
+                std::fs::rename(staging.join(a), staging.join(&tmp))?;
+                moves.push((tmp, b.clone()));
+            }
+        }
+    }
+    for (tmp, b) in moves {
+        std::fs::rename(staging.join(tmp), staging.join(b))?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&index)?)?;
     Ok(())
 }
 
@@ -805,7 +944,7 @@ mod write_tests {
         tracks[1].slots[2] = Some(Loop { name: "b".into(), audio: Arc::new(Audio { samples: tone(3.0), ..Default::default() }) });
         let draft = Draft { name: "Mi Pack".into(), author: "".into(), bpm: 124.0, stretch: false, image: None, tracks };
 
-        let summary = install_over(&draft, &target, &backups).unwrap();
+        let summary = install_over(&draft, &target, &backups, None).unwrap();
         assert_eq!(summary.included, 1);
         assert_eq!(summary.skipped, vec!["b".to_string()]);
         let index: Index = serde_json::from_slice(&std::fs::read(pack_dir.join("index.json")).unwrap()).unwrap();
@@ -828,7 +967,7 @@ mod write_tests {
         assert_eq!(std::fs::read(backups.join(&target.id).join("Kicks 1.flac")).unwrap(), b"original kick");
 
         // A second install keeps the first backup (the true original).
-        install_over(&draft, &target, &backups).unwrap();
+        install_over(&draft, &target, &backups, None).unwrap();
         assert_eq!(std::fs::read(backups.join(&target.id).join("Kicks 1.flac")).unwrap(), b"original kick");
 
         // Export, then open the zip back into the editor.
@@ -839,10 +978,82 @@ mod write_tests {
         assert_eq!(opened.tracks[0].2[0].1.name, "a");
         assert_eq!(opened.tracks[0].2.len(), 1);
 
-        restore(&target, &backups).unwrap();
+        restore(&target, &backups, None).unwrap();
         assert_eq!(std::fs::read(pack_dir.join("Kicks 1.flac")).unwrap(), b"original kick");
         assert!(!backups.join(&target.id).exists());
         assert!(!custom_names_file(&backups, &target.id).exists());
         assert!(!packs.join(".looper-pack-electro-swing-124.old").exists());
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use rusqlite::{Connection, params};
+
+    #[test]
+    fn install_renames_loops_in_djay_and_restore_puts_them_back() {
+        let root = std::env::temp_dir().join("lpm-lib-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "looper-pack-test-120";
+        let pack_dir = root.join("Content Packs").join(id);
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let name = |t: usize, s: usize| format!("T{t} {}.flac", s + 1);
+        let tracks: Vec<String> = (0..TRACKS)
+            .map(|t| {
+                let samples: Vec<String> = (0..SLOTS).map(|s| format!(r#"{{"fileName":"{}","duration":2.0}}"#, name(t, s))).collect();
+                format!(r#"{{"category":"Drums","samples":[{}]}}"#, samples.join(","))
+            })
+            .collect();
+        std::fs::write(
+            pack_dir.join("index.json"),
+            format!(r#"{{"name":"Test","summary":"x","bpm":120,"keySignatureIndex":0,"id":"{id}","type":"looperPack","tracks":[{}]}}"#, tracks.join(",")),
+        )
+        .unwrap();
+        let db = root.join("MediaLibrary.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("create table database2 (rowid integer primary key, collection text, key text, data blob, metadata blob)").unwrap();
+        for t in 0..TRACKS {
+            for s in 0..SLOTS {
+                std::fs::write(pack_dir.join(name(t, s)), b"orig").unwrap();
+                conn.execute(
+                    "insert into database2 (collection, key, data) values ('contentPackMediaItems', ?1, ?2)",
+                    params![format!("{t}-{s}"), crate::djaydb::test_record(&name(t, s), id)],
+                )
+                .unwrap();
+            }
+        }
+        drop(conn);
+        let target = Installed { id: id.into(), name: "Test".into(), bpm: 120.0, dir: pack_dir.clone(), own: false, modified: false };
+        let backups = root.join("originals");
+        let mut tracks: Vec<Track> =
+            (0..TRACKS).map(|_| Track { label: "Drums".into(), category: "Drums".into(), slots: Default::default() }).collect();
+        let bar = vec![0.1f32; bar_frames(1, 120.0) * 2];
+        tracks[0].slots[0] = Some(Loop { name: "Güira".into(), audio: Arc::new(Audio { samples: bar.clone(), ..Default::default() }) });
+        let draft = Draft { name: "Mío".into(), author: "".into(), bpm: 120.0, stretch: false, image: None, tracks };
+
+        let summary = install_over(&draft, &target, &backups, Some(&db)).unwrap();
+        assert_eq!(summary.renamed, Ok(1));
+        assert!(pack_dir.join("Güira 1.flac").exists());
+        assert!(!pack_dir.join("T0 1.flac").exists());
+        assert_eq!(file_names(&pack_dir.join("index.json")).unwrap()[0][0], "Güira 1.flac");
+        let rows: Vec<Vec<u8>> = Connection::open(&db)
+            .unwrap()
+            .prepare("select data from database2 order by rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows[0], crate::djaydb::test_record("Güira 1.flac", id));
+        assert_eq!(rows[1], crate::djaydb::test_record(&name(0, 1), id));
+
+        // Installing again keeps the names; restoring needs djay closed and puts djay's back.
+        assert_eq!(install_over(&draft, &target, &backups, Some(&db)).unwrap().renamed, Ok(1));
+        assert!(restore(&target, &backups, None).is_err());
+        restore(&target, &backups, Some(&db)).unwrap();
+        assert!(pack_dir.join("T0 1.flac").exists());
+        let first: Vec<u8> = Connection::open(&db).unwrap().query_row("select data from database2 where rowid = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(first, crate::djaydb::test_record(&name(0, 0), id));
     }
 }

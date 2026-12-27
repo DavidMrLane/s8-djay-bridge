@@ -10,6 +10,7 @@ eframe = "0.31"
 flacenc = "0.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rfd = "0.15"
+rusqlite = { version = "0.32", features = ["bundled"] }
 rodio = "0.20"
 rubato = "0.16"
 serde = { version = "1", features = ["derive"] }

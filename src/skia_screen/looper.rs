@@ -43,6 +43,7 @@ pub(super) fn draw_looper(
     ghosts: &[Option<f32>; 8],
     playing: &[u8; 8],
     pack: Option<&LooperPack>,
+    image: Option<&Image>,
 ) {
     fill(
         canvas,
@@ -55,13 +56,23 @@ pub(super) fn draw_looper(
     let first_loop = 1 + 2 * page;
     text(canvas, "LOOPER", 16.0, 28.0, 20.0, Color::WHITE);
     if let Some(pack) = pack {
-        text(
-            canvas,
-            &pack.name,
-            106.0,
-            28.0,
-            16.0,
-            Color::from_rgb(170, 178, 186),
+        // The pack's picture, then its name.
+        let mut name_x = 106.0;
+        if let Some(image) = image {
+            let rect = Rect::from_xywh(106.0, 8.0, 28.0, 28.0);
+            canvas.save();
+            canvas.clip_rrect(RRect::new_rect_xy(rect, 4.0, 4.0), None, true);
+            draw_cover(canvas, image, rect);
+            canvas.restore();
+            name_x = 142.0;
+        }
+        let name_font = font(16.0);
+        let name = fit_text(&name_font, &pack.name, SCREEN_W - 200.0 - name_x);
+        canvas.draw_str(
+            &name,
+            (name_x, 28.0),
+            &name_font,
+            &paint(Color::from_rgb(170, 178, 186)),
         );
     }
     let info = format!(
@@ -199,6 +210,7 @@ pub(super) fn draw_pack_picker(
     packs: &[PackEntry],
     selected: usize,
     current: Option<&LooperPack>,
+    images: &HashMap<String, Image>,
 ) {
     const X: f32 = 40.0;
     const Y: f32 = 46.0;
@@ -244,17 +256,30 @@ pub(super) fn draw_pack_picker(
             );
         }
         let loaded = current.is_some_and(|current| current.id == pack.id);
+        // The pack's picture to the left of its name.
+        let mut name_x = X + 20.0;
+        if let Some(image) = images.get(&pack.id) {
+            let rect = Rect::from_xywh(X + 16.0, y - 23.0, 30.0, 30.0);
+            canvas.save();
+            canvas.clip_rrect(RRect::new_rect_xy(rect, 4.0, 4.0), None, true);
+            draw_cover(canvas, image, rect);
+            if offset != 0 {
+                fill(canvas, rect.left, rect.top, rect.width(), rect.height(), Color::from_argb(120, 18, 22, 27));
+            }
+            canvas.restore();
+            name_x = X + 56.0;
+        }
         let label = fit_text(
             &row_font,
             &format!("{}{}", pack.name, if loaded { "  ✓" } else { "" }),
-            W - 40.0,
+            X + W - 20.0 - name_x,
         );
         let color = if offset == 0 {
             Color::WHITE
         } else {
             Color::from_rgb(130, 138, 146)
         };
-        canvas.draw_str(&label, (X + 20.0, y), &row_font, &paint(color));
+        canvas.draw_str(&label, (name_x, y), &row_font, &paint(color));
     }
     text(
         canvas,

@@ -22,6 +22,8 @@ pub struct LooperPack {
     pub loops: Vec<Vec<String>>,
     /// Per track: the label djay shows ("Kicks").
     pub labels: Vec<String>,
+    /// The pack's picture (JPEG), as djay shows it.
+    pub image: Option<Vec<u8>>,
 }
 
 impl LooperPack {
@@ -93,6 +95,8 @@ pub fn watch() -> Receiver<LooperPack> {
 pub struct PackEntry {
     pub id: String,
     pub name: String,
+    /// The pack's picture (JPEG).
+    pub image: Option<Vec<u8>>,
 }
 
 /// Every Looper pack on this Mac: downloaded packs and those built into djay, sorted by name.
@@ -128,7 +132,8 @@ pub fn available_packs() -> Vec<PackEntry> {
                     }
                     _ => index.name,
                 };
-                packs.push(PackEntry { id, name });
+                let image = std::fs::read(entry.path().join("image.jpg")).ok();
+                packs.push(PackEntry { id, name, image });
             }
         }
     }
@@ -193,6 +198,14 @@ fn custom_index(home: &Path, id: &str) -> PathBuf {
         .join(format!("{id}.json"))
 }
 
+/// A pack's picture: downloaded packs keep it next to their index, built-in ones in the app.
+fn pack_image(home: &Path, id: &str) -> Option<Vec<u8>> {
+    let downloaded = downloaded_index(home, id).with_file_name("image.jpg");
+    std::fs::read(downloaded)
+        .or_else(|_| std::fs::read(Path::new(APP_BUNDLE).join("Contents/Resources").join(id).join("image.jpg")))
+        .ok()
+}
+
 fn index_stamp(home: &Path, id: &str) -> Option<std::time::SystemTime> {
     std::fs::metadata(downloaded_index(home, id))
         .and_then(|m| m.modified())
@@ -241,6 +254,8 @@ fn load_pack(home: &Path, id: &str) -> Option<LooperPack> {
         .or_else(|| find_in_bundle(Path::new(APP_BUNDLE), id, 0))?;
     // Newer Looper Pack Maker versions keep djay's file names (djay looks loops up by them)
     // and save your names apart; older ones renamed the files.
+    let installed = loop_names(&index);
+    let image = pack_image(home, id);
     let index = read_index(&custom_index(home, id)).unwrap_or(index);
     let current = loop_names(&index);
     // djay keeps showing its own pack and loop names after Looper Pack Maker replaces
@@ -255,6 +270,7 @@ fn load_pack(home: &Path, id: &str) -> Option<LooperPack> {
             name: index.name,
             loops: current,
             labels,
+            image,
         });
     };
     let djay = loop_names(&original);
@@ -265,13 +281,19 @@ fn load_pack(home: &Path, id: &str) -> Option<LooperPack> {
             names
                 .iter()
                 .enumerate()
-                .map(
-                    |(s, djay_name)| match current.get(t).and_then(|l| l.get(s)) {
+                .map(|(s, djay_name)| {
+                    // Looper Pack Maker renamed the loop in djay too: show what djay shows.
+                    if let Some(shown) = installed.get(t).and_then(|l| l.get(s))
+                        && shown != djay_name
+                    {
+                        return shown.clone();
+                    }
+                    match current.get(t).and_then(|l| l.get(s)) {
                         Some(mine) if mine.contains(" vacio ") => format!("{djay_name}: —"),
                         Some(mine) if mine != djay_name => format!("{djay_name}: {mine}"),
                         _ => djay_name.clone(),
-                    },
-                )
+                    }
+                })
                 .collect()
         })
         .collect();
@@ -289,6 +311,7 @@ fn load_pack(home: &Path, id: &str) -> Option<LooperPack> {
         name,
         loops,
         labels,
+        image,
     })
 }
 

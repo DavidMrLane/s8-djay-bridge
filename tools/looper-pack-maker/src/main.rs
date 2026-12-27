@@ -2,6 +2,7 @@
 //! keeps its downloaded packs.
 
 mod audio;
+mod djaydb;
 mod pack;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Sense, Stroke, Vec2};
@@ -454,8 +455,11 @@ impl App {
                 let _ = tx.send(Job::Installed(Err(e)));
                 return;
             }
+            // djay keeps its library in memory and writes it back, so the loop names in it
+            // are changed only while djay is closed.
+            let library = djaydb::library().ok().filter(|_| !djay_running());
             let result = pack::backups_dir()
-                .and_then(|backups| pack::install_over(&draft, &target, &backups))
+                .and_then(|backups| pack::install_over(&draft, &target, &backups, library.as_deref()))
                 .map(|summary| {
                     let mut message = if close_djay {
                         format!("Done: {} loop(s) inside the “{}” pack. djay is opening again with them.", summary.included, target.name)
@@ -467,6 +471,10 @@ impl App {
                     }
                     if summary.stretched > 0 {
                         message.push_str(&format!(" {} stretched to {} BPM.", summary.stretched, target.bpm));
+                    }
+                    match &summary.renamed {
+                        Ok(_) => message.push_str(" djay shows your loop names."),
+                        Err(why) => message.push_str(&format!(" djay keeps its loop names ({why}).")),
                     }
                     (target.id.clone(), message)
                 })
@@ -823,7 +831,8 @@ impl App {
             }
             "restore" => {
                 self.confirm_delete = None;
-                self.status = match pack::backups_dir().and_then(|b| pack::restore(&pack, &b)) {
+                let library = djaydb::library().ok().filter(|_| !djay_running());
+                self.status = match pack::backups_dir().and_then(|b| pack::restore(&pack, &b, library.as_deref())) {
                     Ok(()) => format!("“{}” is back to its original loops. Reload it in djay.", pack.id),
                     Err(e) => format!("Could not restore: {e:#}"),
                 };
