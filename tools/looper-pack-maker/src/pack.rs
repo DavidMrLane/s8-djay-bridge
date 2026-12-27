@@ -277,65 +277,94 @@ pub fn backups_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join("Library/Application Support/Looper Pack Maker/originals"))
 }
 
-/// Fills `staging` with the pack: FLACs, index.json and image.jpg.
-fn build(draft: &Draft, staging: &Path, id: &str, cover: &[u8]) -> Result<Summary> {
+/// Your names for the loops of a pack whose audio this app replaced. djay keeps looking
+/// for its own file names, so the files keep them and your names live here.
+pub fn custom_names_file(backups: &Path, id: &str) -> PathBuf {
+    backups.parent().unwrap_or(backups).join("custom").join(format!("{id}.json"))
+}
+
+/// Fills `staging` with `backup` (djay's original pack) carrying your audio: every file keeps
+/// djay's name, because djay looks loops up by the names in its own catalogue. Returns your
+/// names for the loops, laid out like the pack, for the S8 to show.
+fn build_over(draft: &Draft, staging: &Path, backup: &Path, cover: &[u8]) -> Result<(Summary, Index)> {
+    let mut original: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(backup.join("index.json")).context("the backup has no index.json")?)
+            .context("invalid index.json in the backup")?;
+    // Copy everything else djay shipped with the pack untouched.
+    for entry in std::fs::read_dir(backup)?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.path().is_file() && name != "index.json" && name != "image.jpg" && !name.ends_with(".flac") {
+            std::fs::copy(entry.path(), staging.join(&name))?;
+        }
+    }
     let mut summary = Summary { included: 0, skipped: Vec::new() };
-    let mut tracks = Vec::new();
-    let mut used_labels: Vec<String> = Vec::new();
-    let silent = |staging: &Path, label: &str, slot: usize| -> Result<IndexSample> {
-        // djay's packs always have 8 tracks × 6 loops, so a free slot gets one silent bar.
-        let frames = bar_frames(1, draft.bpm);
-        let file_name = format!("{} vacio {}.flac", clean_file_name(label), slot + 1);
-        std::fs::write(staging.join(&file_name), audio::encode_flac(&Audio { samples: vec![0.0; frames * 2], ..Default::default() })?)?;
-        Ok(IndexSample { file_name, duration: rounded(frames) })
-    };
-    for track in &draft.tracks {
-        let base = if track.label.trim().is_empty() { "Pista".to_string() } else { track.label.trim().to_string() };
-        let repeat = used_labels.iter().filter(|l| **l == base).count();
-        used_labels.push(base.clone());
-        let label = if repeat == 0 { base } else { format!("{base} {}", repeat + 1) };
+    let mut names = Vec::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let tracks = original.get_mut("tracks").and_then(|t| t.as_array_mut()).context("the backup's index.json has no tracks")?;
+    for (t, track) in tracks.iter_mut().enumerate() {
+        let draft_track = draft.tracks.get(t);
+        let label = draft_track.map(|d| d.label.trim().to_string()).filter(|l| !l.is_empty()).unwrap_or_else(|| format!("Track {}", t + 1));
+        let category = track.get("category").and_then(|c| c.as_str()).unwrap_or("Melody").to_string();
         let mut samples = Vec::new();
-        for (slot, entry) in track.slots.iter().enumerate() {
-            let Some(entry) = entry else {
-                samples.push(silent(staging, &label, slot)?);
-                continue;
+        let Some(list) = track.get_mut("samples").and_then(|s| s.as_array_mut()) else { continue };
+        for (slot, sample) in list.iter_mut().enumerate() {
+            let file_name = sample.get("fileName").and_then(|f| f.as_str()).context("a loop in the backup has no fileName")?.to_string();
+            let entry = draft_track.and_then(|d| d.slots.get(slot)).and_then(|e| e.as_ref());
+            let fitted = entry.and_then(|e| match fit(e.seconds(), draft.bpm) {
+                Fit::Bars(bars) => Some((e, bar_frames(bars, draft.bpm))),
+                Fit::OffTempo { .. } => {
+                    summary.skipped.push(e.name.clone());
+                    None
+                }
+            });
+            let (audio, frames, mine) = match fitted {
+                Some((e, frames)) => {
+                    summary.included += 1;
+                    (e.audio.fit(frames), frames, clean_file_name(e.name.trim()))
+                }
+                // A free slot plays one silent bar; the S8 shows it as "—".
+                None => {
+                    let frames = bar_frames(1, draft.bpm);
+                    (Audio { samples: vec![0.0; frames * 2], ..Default::default() }, frames, format!("{} vacio {}", clean_file_name(&label), slot + 1))
+                }
             };
-            let Fit::Bars(bars) = fit(entry.seconds(), draft.bpm) else {
-                summary.skipped.push(entry.name.clone());
-                samples.push(silent(staging, &label, slot)?);
-                continue;
-            };
-            let frames = bar_frames(bars, draft.bpm);
-            // Files keep the user's loop name, so the S8 can show it next to djay's name.
-            let stem = clean_file_name(entry.name.trim());
-            let stem = if stem.is_empty() { format!("{label} {}", slot + 1) } else { stem };
-            let mut file_name = format!("{stem}.flac");
+            // Your names must be unique too: they become file names when the pack is exported.
+            let mut unique = mine.clone();
             let mut copy = 2;
-            while staging.join(&file_name).exists() {
-                file_name = format!("{stem} {copy}.flac");
+            while !used.insert(unique.to_lowercase()) {
+                unique = format!("{mine} {copy}");
                 copy += 1;
             }
-            std::fs::write(staging.join(&file_name), audio::encode_flac(&entry.audio.fit(frames))?)?;
-            samples.push(IndexSample { file_name, duration: rounded(frames) });
-            summary.included += 1;
+            let mine = unique;
+            std::fs::write(staging.join(&file_name), audio::encode_flac(&audio)?)?;
+            sample["duration"] = serde_json::json!(rounded(frames));
+            samples.push(IndexSample { file_name: format!("{mine}.flac"), duration: rounded(frames) });
         }
-        tracks.push(IndexTrack { category: track.category.clone(), samples });
+        names.push(IndexTrack { category, samples });
+    }
+    // Loops placed beyond djay's grid have nowhere to go.
+    for (t, track) in draft.tracks.iter().enumerate() {
+        let slots = original["tracks"].get(t).and_then(|tr| tr["samples"].as_array()).map_or(0, |s| s.len());
+        summary.skipped.extend(track.slots.iter().skip(slots).flatten().map(|e| e.name.clone()));
     }
     if summary.included == 0 {
         bail!("no on-tempo loops to save");
     }
-    let index = Index {
+    if draft.change_bpm {
+        original["bpm"] = serde_json::json!(draft.bpm.round() as i64);
+    }
+    std::fs::write(staging.join("index.json"), serde_json::to_vec_pretty(&original)?)?;
+    std::fs::write(staging.join("image.jpg"), cover)?;
+    let custom = Index {
         name: draft.name.trim().to_string(),
         summary: if draft.author.trim().is_empty() { "Custom".into() } else { draft.author.trim().into() },
         bpm: draft.bpm.round(),
         key_signature_index: 0,
-        id: id.to_string(),
+        id: original["id"].as_str().unwrap_or_default().to_string(),
         kind: "looperPack".into(),
-        tracks,
+        tracks: names,
     };
-    std::fs::write(staging.join("index.json"), serde_json::to_vec_pretty(&index)?)?;
-    std::fs::write(staging.join("image.jpg"), cover)?;
-    Ok(summary)
+    Ok((summary, custom))
 }
 
 /// djay only loads Looper packs it knows, so custom loops go inside one of the user's
@@ -366,13 +395,19 @@ pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result
     let staging = parent.join(format!(".{}.tmp", target.id));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).with_context(|| format!("could not write to {}", parent.display()))?;
-    let summary = match build(draft, &staging, &target.id, &cover) {
-        Ok(summary) => summary,
+    let (summary, custom) = match build_over(draft, &staging, &backup, &cover) {
+        Ok(built) => built,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
     };
+    // Your names go in first, so the bridge finds them when it sees the pack change.
+    let names = custom_names_file(backups, &target.id);
+    if let Some(dir) = names.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&names, serde_json::to_vec_pretty(&custom)?)?;
     swap(&staging, &target.dir)?;
     Ok(summary)
 }
@@ -389,6 +424,7 @@ pub fn restore(target: &Installed, backups: &Path) -> Result<()> {
     copy_dir(&backup, &staging)?;
     swap(&staging, &target.dir)?;
     std::fs::remove_dir_all(&backup)?;
+    let _ = std::fs::remove_file(custom_names_file(backups, &target.id));
     Ok(())
 }
 
@@ -458,14 +494,34 @@ pub struct Installed {
 pub fn pack_loops(dir: &Path) -> Result<Vec<(String, Vec<(String, PathBuf)>)>> {
     let index: Index = serde_json::from_slice(&std::fs::read(dir.join("index.json")).context("index.json is missing")?)
         .context("invalid index.json")?;
+    // For a pack with your loops, show your names next to the files djay plays.
+    let id = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let custom: Option<Index> = backups_dir()
+        .ok()
+        .and_then(|b| std::fs::read(custom_names_file(&b, &id)).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     Ok(index
         .tracks
         .into_iter()
-        .map(|track| {
+        .enumerate()
+        .map(|(t, track)| {
             let loops = track
                 .samples
                 .into_iter()
-                .map(|s| (s.file_name.trim_end_matches(".flac").to_string(), dir.join(&s.file_name)))
+                .enumerate()
+                .map(|(i, s)| {
+                    let djay = s.file_name.trim_end_matches(".flac").to_string();
+                    let mine = custom
+                        .as_ref()
+                        .and_then(|c| c.tracks.get(t)?.samples.get(i))
+                        .map(|m| m.file_name.trim_end_matches(".flac").to_string());
+                    let name = match mine {
+                        Some(m) if m.contains(" vacio ") => format!("{djay}: —"),
+                        Some(m) => format!("{djay}: {m}"),
+                        None => djay,
+                    };
+                    (name, dir.join(&s.file_name))
+                })
                 .collect();
             (track.category, loops)
         })
@@ -505,11 +561,34 @@ pub fn delete(pack: &Installed) -> Result<()> {
 }
 
 /// Saves a pack folder as a `.zip` (the folder at the root of the archive).
-pub fn export_zip(dir: &Path, target: &Path) -> Result<()> {
+pub fn export_zip(dir: &Path, target: &Path, backups: &Path) -> Result<()> {
     let id = dir.file_name().context("folder without a name")?.to_string_lossy().to_string();
     let file = std::fs::File::create(target)?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    // A djay pack with your loops: export it under your names, so opening the zip gives
+    // back your loops rather than djay's file names.
+    let custom: Option<Index> = std::fs::read(custom_names_file(backups, &id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if let Some(custom) = custom {
+        let installed: Index = serde_json::from_slice(&std::fs::read(dir.join("index.json"))?)?;
+        for (t, track) in custom.tracks.iter().enumerate() {
+            for (i, mine) in track.samples.iter().enumerate() {
+                let Some(djay) = installed.tracks.get(t).and_then(|tr| tr.samples.get(i)) else { continue };
+                zip.start_file(format!("{id}/{}", mine.file_name), options)?;
+                zip.write_all(&std::fs::read(dir.join(&djay.file_name))?)?;
+            }
+        }
+        zip.start_file(format!("{id}/index.json"), options)?;
+        zip.write_all(&serde_json::to_vec_pretty(&custom)?)?;
+        if let Ok(image) = std::fs::read(dir.join("image.jpg")) {
+            zip.start_file(format!("{id}/image.jpg"), options)?;
+            zip.write_all(&image)?;
+        }
+        zip.finish()?;
+        return Ok(());
+    }
     let mut names: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
     names.sort_by_key(|e| e.file_name());
     for entry in names {
@@ -648,9 +727,30 @@ mod write_tests {
         let packs = root.join("Content Packs");
         let pack_dir = packs.join("looper-pack-electro-swing-124");
         std::fs::create_dir_all(&pack_dir).unwrap();
-        std::fs::write(pack_dir.join("index.json"), br#"{"name":"Electro Swing","summary":"Loopmasters","bpm":124,"keySignatureIndex":3,"id":"looper-pack-electro-swing-124","type":"looperPack","tracks":[]}"#).unwrap();
+        // djay's pack: 8 tracks × 6 loops, with its own file names and an extra key we must keep.
+        let tracks_json: Vec<String> = (0..TRACKS)
+            .map(|t| {
+                let samples: Vec<String> = (0..SLOTS)
+                    .map(|s| {
+                        let name = if t == 0 { format!("Kicks {}", s + 1) } else { format!("T{t} {}", s + 1) };
+                        format!(r#"{{"fileName":"{name}.flac","duration":3.871}}"#)
+                    })
+                    .collect();
+                format!(r#"{{"category":"Drums","samples":[{}]}}"#, samples.join(","))
+            })
+            .collect();
+        let original = format!(
+            r#"{{"name":"Electro Swing","summary":"Loopmasters","bpm":124,"keySignatureIndex":3,"id":"looper-pack-electro-swing-124","type":"looperPack","extra":"keep","tracks":[{}]}}"#,
+            tracks_json.join(",")
+        );
+        std::fs::write(pack_dir.join("index.json"), original).unwrap();
         std::fs::write(pack_dir.join("image.jpg"), b"original image").unwrap();
-        std::fs::write(pack_dir.join("Kicks 1.flac"), b"original kick").unwrap();
+        for t in 0..TRACKS {
+            for s in 0..SLOTS {
+                let name = if t == 0 { format!("Kicks {}", s + 1) } else { format!("T{t} {}", s + 1) };
+                std::fs::write(pack_dir.join(format!("{name}.flac")), b"original kick").unwrap();
+            }
+        }
         let target = Installed { id: "looper-pack-electro-swing-124".into(), name: "Electro Swing".into(), bpm: 124.0, dir: pack_dir.clone(), own: false, modified: false };
         let backups = root.join("originals");
 
@@ -668,9 +768,18 @@ mod write_tests {
         assert_eq!(index.id, "looper-pack-electro-swing-124");
         assert_eq!(index.tracks.len(), 8);
         assert!(index.tracks.iter().all(|t| t.samples.len() == SLOTS));
-        assert_eq!(index.tracks[0].samples[0].file_name, "a.flac");
+        // Files keep djay's names (djay looks them up by those), with your audio and length.
+        assert_eq!(index.tracks[0].samples[0].file_name, "Kicks 1.flac");
         assert_eq!(index.tracks[0].samples[0].duration, 1.935);
-        assert_eq!(audio::decode(&pack_dir.join("a.flac")).unwrap().frames(), bar_frames(1, 124.0));
+        assert_eq!(audio::decode(&pack_dir.join("Kicks 1.flac")).unwrap().frames(), bar_frames(1, 124.0));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(pack_dir.join("index.json")).unwrap()).unwrap();
+        assert_eq!(raw["extra"], "keep");
+        assert_eq!(raw["name"], "Electro Swing");
+        // Your names are kept apart for the S8 and the Listen window.
+        let custom: Index = serde_json::from_slice(&std::fs::read(custom_names_file(&backups, &target.id)).unwrap()).unwrap();
+        assert_eq!(custom.name, "Mi Pack");
+        assert_eq!(custom.tracks[0].samples[0].file_name, "a.flac");
+        assert!(custom.tracks[0].samples[1].file_name.contains(" vacio "));
         assert_eq!(std::fs::read(pack_dir.join("image.jpg")).unwrap(), b"original image");
         assert_eq!(std::fs::read(backups.join(&target.id).join("Kicks 1.flac")).unwrap(), b"original kick");
 
@@ -680,7 +789,7 @@ mod write_tests {
 
         // Export, then open the zip back into the editor.
         let zip_path = root.join("p.zip");
-        export_zip(&pack_dir, &zip_path).unwrap();
+        export_zip(&pack_dir, &zip_path, &backups).unwrap();
         let opened = open_zip(&zip_path).unwrap();
         assert_eq!(opened.name, "Mi Pack");
         assert_eq!(opened.tracks[0].2[0].1.name, "a");
@@ -689,6 +798,7 @@ mod write_tests {
         restore(&target, &backups).unwrap();
         assert_eq!(std::fs::read(pack_dir.join("Kicks 1.flac")).unwrap(), b"original kick");
         assert!(!backups.join(&target.id).exists());
+        assert!(!custom_names_file(&backups, &target.id).exists());
         assert!(!packs.join(".looper-pack-electro-swing-124.old").exists());
     }
 }

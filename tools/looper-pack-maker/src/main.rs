@@ -650,7 +650,7 @@ impl App {
                     .add_filter("Pack", &["zip"])
                     .save_file()
                 {
-                    self.status = match pack::export_zip(&pack.dir, &target) {
+                    self.status = match pack::backups_dir().and_then(|b| pack::export_zip(&pack.dir, &target, &b)) {
                         Ok(()) => format!("Exported to {}.", target.display()),
                         Err(e) => format!("Could not export: {e:#}"),
                     };

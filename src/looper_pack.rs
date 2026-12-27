@@ -187,6 +187,12 @@ fn original_index(home: &Path, id: &str) -> PathBuf {
         .join("index.json")
 }
 
+/// Your names for a pack's loops, saved by Looper Pack Maker.
+fn custom_index(home: &Path, id: &str) -> PathBuf {
+    home.join("Library/Application Support/Looper Pack Maker/custom")
+        .join(format!("{id}.json"))
+}
+
 fn index_stamp(home: &Path, id: &str) -> Option<std::time::SystemTime> {
     std::fs::metadata(downloaded_index(home, id))
         .and_then(|m| m.modified())
@@ -233,6 +239,9 @@ fn label(first_loop: &str) -> String {
 fn load_pack(home: &Path, id: &str) -> Option<LooperPack> {
     let index = read_index(&downloaded_index(home, id))
         .or_else(|| find_in_bundle(Path::new(APP_BUNDLE), id, 0))?;
+    // Newer Looper Pack Maker versions keep djay's file names (djay looks loops up by them)
+    // and save your names apart; older ones renamed the files.
+    let index = read_index(&custom_index(home, id)).unwrap_or(index);
     let current = loop_names(&index);
     // djay keeps showing its own pack and loop names after Looper Pack Maker replaces
     // the loops, so show both: "djay name: your name".
