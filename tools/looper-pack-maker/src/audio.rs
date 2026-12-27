@@ -40,7 +40,7 @@ impl Audio {
 }
 
 pub fn decode(path: &Path) -> Result<Audio> {
-    let file = std::fs::File::open(path).with_context(|| format!("no se pudo abrir {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -49,14 +49,14 @@ pub fn decode(path: &Path) -> Result<Audio> {
     let options = FormatOptions { enable_gapless: true, ..Default::default() };
     let probed = symphonia::default::get_probe()
         .format(&hint, stream, &options, &MetadataOptions::default())
-        .map_err(|e| anyhow::anyhow!("formato de audio no reconocido ({e})"))?;
+        .map_err(|e| anyhow::anyhow!("unrecognised audio format ({e})"))?;
     let mut format = probed.format;
-    let track = format.default_track().context("el archivo no tiene audio")?;
+    let track = format.default_track().context("the file has no audio")?;
     let track_id = track.id;
     let mut rate = track.codec_params.sample_rate.unwrap_or(RATE);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .context("códec no soportado")?;
+        .context("unsupported codec")?;
 
     let mut left = Vec::new();
     let mut right = Vec::new();
@@ -86,7 +86,7 @@ pub fn decode(path: &Path) -> Result<Audio> {
         }
     }
     if left.is_empty() {
-        bail!("el archivo está vacío");
+        bail!("the file is empty");
     }
     let (left, right) = if rate == RATE {
         (left, right)
@@ -148,14 +148,14 @@ pub fn encode_flac(audio: &Audio) -> Result<Vec<u8>> {
         .collect();
     let config = flacenc::config::Encoder::default()
         .into_verified()
-        .map_err(|e| anyhow::anyhow!("configuración FLAC: {e:?}"))?;
+        .map_err(|e| anyhow::anyhow!("FLAC settings: {e:?}"))?;
     let source = flacenc::source::MemSource::from_samples(&ints, 2, 16, RATE as usize);
     let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-        .map_err(|e| anyhow::anyhow!("no se pudo crear el FLAC: {e:?}"))?;
+        .map_err(|e| anyhow::anyhow!("could not create the FLAC: {e:?}"))?;
     let mut sink = flacenc::bitsink::ByteSink::new();
     stream
         .write(&mut sink)
-        .map_err(|e| anyhow::anyhow!("no se pudo escribir el FLAC: {e:?}"))?;
+        .map_err(|e| anyhow::anyhow!("could not write the FLAC: {e:?}"))?;
     let mut bytes = sink.as_slice().to_vec();
     // flacenc stores the (shorter) last block as the minimum block size. The FLAC spec
     // excludes the last block from that field, and some decoders reject the file

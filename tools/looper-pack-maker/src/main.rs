@@ -120,7 +120,7 @@ impl App {
             manual: false,
             pending: 0,
             busy: false,
-            status: "Arrastra tus loops a la ventana o usa «Agregar loops».".into(),
+            status: "Drag your loops onto the window or use “Add loops…”.".into(),
             jobs_tx,
             jobs_rx,
             packs_open: false,
@@ -153,7 +153,7 @@ impl App {
             return;
         }
         self.pending += paths.len();
-        self.status = format!("Leyendo {} archivo(s)…", self.pending);
+        self.status = format!("Reading {} file(s)…", self.pending);
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
             for path in paths {
@@ -275,7 +275,7 @@ impl App {
         self.stop();
         let Some(entry) = self.get(place).cloned() else { return };
         let Some(preview) = &self.preview else {
-            self.status = "No hay salida de audio disponible para escuchar.".into();
+            self.status = "No audio output available for listening.".into();
             return;
         };
         use rodio::Source;
@@ -294,7 +294,7 @@ impl App {
             return;
         }
         let Some(target) = self.target.as_ref().and_then(|id| self.packs.iter().find(|p| &p.id == id)).cloned() else {
-            self.status = "Elige primero el pack de djay donde van tus loops (Pack destino).".into();
+            self.status = "First choose the djay pack your loops go into (Target pack).".into();
             return;
         };
         let draft = pack::Draft {
@@ -309,22 +309,22 @@ impl App {
                 .collect(),
         };
         self.busy = true;
-        self.status = format!("Instalando sobre «{}»…", target.name);
+        self.status = format!("Installing over “{}”…", target.name);
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
             let result = pack::backups_dir()
                 .and_then(|backups| pack::install_over(&draft, &target, &backups))
                 .map(|summary| {
                     let mut message = format!(
-                        "Listo: {} loop(s) dentro del pack «{}». En djay carga otro pack y vuelve a este (o reinicia djay) para oírlos.",
+                        "Done: {} loop(s) inside the “{}” pack. In djay, load another pack and come back to this one (or restart djay) to hear them.",
                         summary.included, target.name
                     );
                     if !summary.skipped.is_empty() {
-                        message.push_str(&format!(" Fuera de tempo, no incluidos: {}.", summary.skipped.join(", ")));
+                        message.push_str(&format!(" Off tempo, left out: {}.", summary.skipped.join(", ")));
                     }
                     (target.id.clone(), message)
                 })
-                .map_err(|e| format!("No se pudo instalar: {e:#}"));
+                .map_err(|e| format!("Could not install: {e:#}"));
             let _ = tx.send(Job::Installed(result));
         });
     }
@@ -349,9 +349,9 @@ impl App {
                         self.tracks[t].slots[slot] = Some(entry);
                     }
                 }
-                self.status = format!("Pack abierto ({} BPM). Elige el pack destino e instálalo.", opened.bpm);
+                self.status = format!("Pack opened ({} BPM). Choose the target pack and install it.", opened.bpm);
             }
-            Err(e) => self.status = format!("No se pudo abrir: {e:#}"),
+            Err(e) => self.status = format!("Could not open: {e:#}"),
         }
     }
 
@@ -361,7 +361,7 @@ impl App {
             Ok(tracks) => {
                 self.viewing = Some(Viewing { name: pack.name.clone(), bpm: pack.bpm, modified: pack.modified, tracks });
             }
-            Err(e) => self.status = format!("No se pudo leer el pack: {e:#}"),
+            Err(e) => self.status = format!("Could not read the pack: {e:#}"),
         }
     }
 
@@ -372,7 +372,7 @@ impl App {
         }
         self.stop();
         let Some(preview) = &self.preview else {
-            self.status = "No hay salida de audio disponible para escuchar.".into();
+            self.status = "No audio output available for listening.".into();
             return;
         };
         match audio::decode(path) {
@@ -382,7 +382,7 @@ impl App {
                 preview.sink.play();
                 self.playing_file = Some(path.to_path_buf());
             }
-            Err(e) => self.status = format!("No se pudo escuchar: {e:#}"),
+            Err(e) => self.status = format!("Could not play: {e:#}"),
         }
     }
 
@@ -391,10 +391,10 @@ impl App {
         let mut open = true;
         let mut clicked: Option<PathBuf> = None;
         let title = format!(
-            "Loops de «{}» · {} BPM{}",
+            "Loops in “{}” · {} BPM{}",
             view.name,
             view.bpm.round(),
-            if view.modified { " · con tus loops" } else { "" }
+            if view.modified { " · with your loops" } else { "" }
         );
         egui::Window::new(title)
             .id(egui::Id::new("viewing"))
@@ -402,7 +402,7 @@ impl App {
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label("Clic en un loop para escucharlo; otro clic lo para.");
+                ui.label("Click a loop to hear it; click again to stop.");
                 ui.add_space(6.0);
                 ui.horizontal_top(|ui| {
                     for (t, (category, loops)) in view.tracks.iter().enumerate().take(TRACKS) {
@@ -436,7 +436,7 @@ impl App {
         self.catalog = pack::read_catalog();
         match pack::list_installed() {
             Ok(packs) => self.packs = packs,
-            Err(e) => self.status = format!("{e:#}. Si macOS lo bloquea, dale a esta app «Acceso total al disco»."),
+            Err(e) => self.status = format!("{e:#}. If macOS blocks it, give this app “Full Disk Access”."),
         }
     }
 
@@ -447,7 +447,7 @@ impl App {
                     self.pending = self.pending.saturating_sub(1);
                     match result {
                         Ok(entry) => self.auto_place(entry),
-                        Err(e) => self.status = format!("No se pudo leer {e}"),
+                        Err(e) => self.status = format!("Could not read {e}"),
                     }
                 }
                 Job::ImportDone => {
@@ -457,9 +457,9 @@ impl App {
                     if self.pending == 0 {
                         let off = self.count_off_tempo();
                         self.status = if off == 0 {
-                            "Loops cargados. Todos cuadran con el BPM.".into()
+                            "Loops loaded. All of them fit the BPM.".into()
                         } else {
-                            format!("Loops cargados. {off} en rojo no cuadran con {} BPM y no se incluirán.", self.bpm)
+                            format!("Loops loaded. {off} in red don't fit {} BPM and will be left out.", self.bpm)
                         };
                     }
                 }
@@ -508,7 +508,7 @@ impl App {
         match &entry {
             None => {
                 painter.rect_filled(rect, radius, Color32::from_gray(38));
-                painter.text(rect.center(), Align2::CENTER_CENTER, "vacío", FontId::proportional(12.0), Color32::from_gray(90));
+                painter.text(rect.center(), Align2::CENTER_CENTER, "empty", FontId::proportional(12.0), Color32::from_gray(90));
             }
             Some(entry) => {
                 let fit = pack::fit(entry.seconds(), self.bpm);
@@ -524,11 +524,11 @@ impl App {
                 painter.text(rect.left_top() + Vec2::new(8.0, 7.0), Align2::LEFT_TOP, name, FontId::proportional(13.0), Color32::WHITE);
                 let (detail, detail_color) = match fit {
                     Fit::Bars(bars) => (
-                        format!("{bars} {}", if bars == 1 { "compás" } else { "compases" }),
+                        format!("{bars} {}", if bars == 1 { "bar" } else { "bars" }),
                         Color32::from_gray(215),
                     ),
                     Fit::OffTempo { .. } => (
-                        format!("Está a {:.1} BPM", pack::loop_bpm(entry.seconds(), self.bpm)),
+                        format!("At {:.1} BPM", pack::loop_bpm(entry.seconds(), self.bpm)),
                         Color32::from_rgb(255, 120, 120),
                     ),
                 };
@@ -548,14 +548,14 @@ impl App {
     fn packs_window(&mut self, ctx: &egui::Context) {
         let mut open = self.packs_open;
         let mut action: Option<(String, &'static str)> = None;
-        egui::Window::new("Mis packs").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        egui::Window::new("My packs").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             if self.packs.is_empty() {
-                ui.label("No se encontraron packs del Looper descargados.");
+                ui.label("No downloaded Looper packs found.");
             }
             egui::Grid::new("packs").num_columns(6).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
                 ui.strong("Pack");
                 ui.strong("BPM");
-                ui.strong("Estado");
+                ui.strong("Status");
                 ui.label("");
                 ui.label("");
                 ui.label("");
@@ -565,23 +565,23 @@ impl App {
                     ui.label(&p.name);
                     ui.label(format!("{}", p.bpm.round()));
                     ui.label(if p.own {
-                        "Carpeta aparte (djay no la usa)"
+                        "Separate folder (djay ignores it)"
                     } else if p.modified {
-                        "Con tus loops"
+                        "With your loops"
                     } else {
                         "Original"
                     });
-                    if ui.add_enabled_ui(!p.own, |ui| ui.add_sized(size, egui::Button::new("Activar"))).inner.clicked() {
+                    if ui.add_enabled_ui(!p.own, |ui| ui.add_sized(size, egui::Button::new("Activate"))).inner.clicked() {
                         action = Some((p.id.clone(), "activate"));
                     }
-                    if ui.add_sized(size, egui::Button::new("Exportar…")).clicked() {
+                    if ui.add_sized(size, egui::Button::new("Export…")).clicked() {
                         action = Some((p.id.clone(), "export"));
                     }
                     let confirming = self.confirm_delete.as_deref() == Some(p.id.as_str());
                     let (label, enabled, what) = if p.own {
-                        (if confirming { "¿Seguro?" } else { "Borrar" }, true, if confirming { "delete" } else { "confirm" })
+                        (if confirming { "Sure?" } else { "Delete" }, true, if confirming { "delete" } else { "confirm" })
                     } else {
-                        (if confirming { "¿Seguro?" } else { "Restaurar" }, p.modified, if confirming { "restore" } else { "confirm" })
+                        (if confirming { "Sure?" } else { "Restore" }, p.modified, if confirming { "restore" } else { "confirm" })
                     };
                     if ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, egui::Button::new(label))).inner.clicked() {
                         action = Some((p.id.clone(), what));
@@ -590,7 +590,7 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            if ui.add_sized([120.0, 24.0], egui::Button::new("Actualizar lista")).clicked() {
+            if ui.add_sized([120.0, 24.0], egui::Button::new("Refresh list")).clicked() {
                 action = Some((String::new(), "refresh"));
             }
         });
@@ -610,8 +610,8 @@ impl App {
                     .save_file()
                 {
                     self.status = match pack::export_zip(&pack.dir, &target) {
-                        Ok(()) => format!("Exportado en {}.", target.display()),
-                        Err(e) => format!("No se pudo exportar: {e:#}"),
+                        Ok(()) => format!("Exported to {}.", target.display()),
+                        Err(e) => format!("Could not export: {e:#}"),
                     };
                 }
             }
@@ -619,7 +619,7 @@ impl App {
             "delete" => {
                 self.confirm_delete = None;
                 self.status = match pack::delete(&pack) {
-                    Ok(()) => format!("«{}» se movió a la Papelera.", pack.name),
+                    Ok(()) => format!("“{}” was moved to the Trash.", pack.name),
                     Err(e) => format!("{e:#}"),
                 };
                 self.refresh_packs();
@@ -627,8 +627,8 @@ impl App {
             "restore" => {
                 self.confirm_delete = None;
                 self.status = match pack::backups_dir().and_then(|b| pack::restore(&pack, &b)) {
-                    Ok(()) => format!("«{}» volvió a sus loops originales. Recárgalo en djay.", pack.id),
-                    Err(e) => format!("No se pudo restaurar: {e:#}"),
+                    Ok(()) => format!("“{}” is back to its original loops. Reload it in djay.", pack.id),
+                    Err(e) => format!("Could not restore: {e:#}"),
                 };
                 self.refresh_packs();
             }
@@ -663,10 +663,10 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("pack").show(ctx, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label("Nombre");
-                ui.add_sized([170.0, 24.0], egui::TextEdit::singleline(&mut self.name).hint_text("Mi pack"));
+                ui.label("Name");
+                ui.add_sized([170.0, 24.0], egui::TextEdit::singleline(&mut self.name).hint_text("My pack"));
                 ui.add_space(12.0);
-                ui.label("Pack destino");
+                ui.label("Target pack");
                 let targets: Vec<(String, String, f64)> =
                     self.packs.iter().filter(|p| !p.own).map(|p| (p.id.clone(), p.name.clone(), p.bpm)).collect();
                 let current = self
@@ -674,11 +674,11 @@ impl eframe::App for App {
                     .as_ref()
                     .and_then(|id| targets.iter().find(|t| &t.0 == id))
                     .map(|t| t.1.clone())
-                    .unwrap_or_else(|| "Elegir…".into());
+                    .unwrap_or_else(|| "Choose…".into());
                 egui::ComboBox::from_id_salt("target").width(170.0).selected_text(current).show_ui(ui, |ui| {
                     for (id, name, bpm) in &targets {
                         let modified = self.packs.iter().any(|p| &p.id == id && p.modified);
-                        let label = if modified { format!("{name} · {bpm} BPM · cambiado") } else { format!("{name} · {bpm} BPM") };
+                        let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
                         if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
                             self.target = Some(id.clone());
                             self.bpm = *bpm;
@@ -690,18 +690,18 @@ impl eframe::App for App {
                         self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
                     if !missing.is_empty() {
                         ui.separator();
-                        ui.label(egui::RichText::new("Sin bajar · bájalos en djay para usarlos").small().weak());
+                        ui.label(egui::RichText::new("Not downloaded · download them in djay to use them").small().weak());
                         for c in missing {
-                            let access = if c.is_free() { "gratis" } else { "suscripción" };
+                            let access = if c.is_free() { "free" } else { "subscription" };
                             ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
                         }
                     }
                 });
                 if !self.catalog.is_empty() {
                     let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
-                    ui.label(egui::RichText::new(format!("{installed} de {} bajados", self.catalog.len())).small().weak());
+                    ui.label(egui::RichText::new(format!("{installed} of {} downloaded", self.catalog.len())).small().weak());
                 }
-                if ui.add_enabled_ui(self.target.is_some(), |ui| ui.add_sized([90.0, 24.0], egui::Button::new("Escuchar…"))).inner.clicked()
+                if ui.add_enabled_ui(self.target.is_some(), |ui| ui.add_sized([90.0, 24.0], egui::Button::new("Listen…"))).inner.clicked()
                     && let Some(id) = self.target.clone()
                 {
                     self.view_pack(&id);
@@ -709,29 +709,29 @@ impl eframe::App for App {
                 ui.add_space(12.0);
                 ui.label(format!("BPM {}", self.bpm.round()));
                 ui.add_space(12.0);
-                ui.label("Autor");
+                ui.label("Author");
                 ui.add_sized([110.0, 24.0], egui::TextEdit::singleline(&mut self.author));
                 ui.add_space(12.0);
-                if ui.add_sized([110.0, 24.0], egui::Button::new("Imagen…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Imagen", &["jpg", "jpeg", "png"]).pick_file()
+                if ui.add_sized([110.0, 24.0], egui::Button::new("Image…")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png"]).pick_file()
                 {
                     self.image = Some(path);
                 }
                 let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-                ui.label(image.unwrap_or_else(|| "(sin imagen: queda la del pack)".into()));
+                ui.label(image.unwrap_or_else(|| "(no image: keeps the pack's own)".into()));
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let button = |ui: &mut egui::Ui, text: &str| ui.add_sized([150.0, 28.0], egui::Button::new(text)).clicked();
-                if button(ui, "Agregar loops…")
+                if button(ui, "Add loops…")
                     && let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
                 {
                     self.import(paths);
                 }
-                if button(ui, "Reordenar por nombre") {
+                if button(ui, "Sort by name") {
                     self.reorder();
                 }
-                if button(ui, "Vaciar") {
+                if button(ui, "Clear") {
                     self.stop();
                     self.tracks = empty_tracks();
                     self.tray.clear();
@@ -739,15 +739,15 @@ impl eframe::App for App {
                     self.manual = false;
                 }
                 ui.add_space(24.0);
-                if ui.add_enabled_ui(!self.busy, |ui| button(ui, "Instalar en el pack")).inner {
+                if ui.add_enabled_ui(!self.busy, |ui| button(ui, "Install into pack")).inner {
                     self.install();
                 }
-                if button(ui, "Abrir pack (.zip)…")
+                if button(ui, "Open pack (.zip)…")
                     && let Some(path) = rfd::FileDialog::new().add_filter("Pack", &["zip"]).pick_file()
                 {
                     self.open_pack(&path);
                 }
-                if button(ui, "Mis packs") {
+                if button(ui, "My packs") {
                     self.packs_open = true;
                     self.refresh_packs();
                 }
@@ -761,12 +761,12 @@ impl eframe::App for App {
                 let selected = self.selected.and_then(|p| self.get(p).map(|l| (p, l.name.clone(), l.seconds())));
                 let enabled = selected.is_some();
                 let playing = selected.as_ref().is_some_and(|(p, ..)| self.playing == Some(*p));
-                if ui.add_enabled_ui(enabled, |ui| ui.add_sized([110.0, 26.0], egui::Button::new(if playing { "■ Parar" } else { "▶ Escuchar" }))).inner.clicked()
+                if ui.add_enabled_ui(enabled, |ui| ui.add_sized([110.0, 26.0], egui::Button::new(if playing { "■ Stop" } else { "▶ Listen" }))).inner.clicked()
                     && let Some((place, ..)) = &selected
                 {
                     self.toggle_play(*place);
                 }
-                if ui.add_enabled_ui(enabled, |ui| ui.add_sized([110.0, 26.0], egui::Button::new("Quitar"))).inner.clicked()
+                if ui.add_enabled_ui(enabled, |ui| ui.add_sized([110.0, 26.0], egui::Button::new("Remove"))).inner.clicked()
                     && let Some((place, ..)) = &selected
                 {
                     self.remove(*place);
@@ -790,7 +790,7 @@ impl eframe::App for App {
                             let [r, g, b] = TRACK_COLORS[t];
                             let (strip, _) = ui.allocate_exact_size(Vec2::new(CELL.x, 4.0), Sense::hover());
                             ui.painter().rect_filled(strip, CornerRadius::same(2), Color32::from_rgb(r, g, b));
-                            ui.add_sized([CELL.x, 24.0], egui::TextEdit::singleline(&mut self.tracks[t].label).hint_text(format!("Pista {}", t + 1)));
+                            ui.add_sized([CELL.x, 24.0], egui::TextEdit::singleline(&mut self.tracks[t].label).hint_text(format!("Track {}", t + 1)));
                             egui::ComboBox::from_id_salt(("category", t))
                                 .width(CELL.x)
                                 .selected_text(self.tracks[t].category.clone())
@@ -807,7 +807,7 @@ impl eframe::App for App {
                 });
                 ui.add_space(12.0);
                 ui.separator();
-                ui.label(format!("Sin asignar ({}) — arrastra aquí para sacar un loop de la grilla", self.tray.len()));
+                ui.label(format!("Unassigned ({}) — drag here to take a loop out of the grid", self.tray.len()));
                 let width = ui.available_width();
                 let per_row = ((width + GAP) / (CELL.x + GAP)).floor().max(1.0) as usize;
                 let count = self.tray.len() + 1;
@@ -888,7 +888,7 @@ fn truncate(text: &str, max: usize) -> String {
 
 /// Switches djay's Looper to the pack, the same way the S8 bridge does.
 fn activate(id: &str) -> String {
-    let Some(home) = std::env::var_os("HOME") else { return "No hay carpeta de usuario.".into() };
+    let Some(home) = std::env::var_os("HOME") else { return "No home folder.".into() };
     let domain = PathBuf::from(home)
         .join("Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Preferences/com.algoriddim.djay-iphone-free");
     match std::process::Command::new("/usr/bin/defaults")
@@ -898,8 +898,8 @@ fn activate(id: &str) -> String {
         .arg(id)
         .status()
     {
-        Ok(status) if status.success() => format!("djay cambió el Looper a {id}."),
-        _ => "No se pudo cambiar el pack en djay.".into(),
+        Ok(status) if status.success() => format!("djay switched the Looper to {id}."),
+        _ => "Could not switch the pack in djay.".into(),
     }
 }
 

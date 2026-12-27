@@ -25,5 +25,5 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 codesign --force --deep -s - "$APP"
-echo "Instalada en: $APP"
+echo "Installed at: $APP"
 open "$APP"

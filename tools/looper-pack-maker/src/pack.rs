@@ -152,7 +152,7 @@ const DJAY_CACHE: &str =
     "Library/Containers/com.algoriddim.djay-iphone-free/Data/Library/Caches/com.algoriddim.djay-iphone-free/fsCachedData";
 
 pub fn content_packs_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("no hay carpeta de usuario")?;
+    let home = std::env::var_os("HOME").context("no home folder")?;
     Ok(PathBuf::from(home).join(CONTENT_PACKS))
 }
 
@@ -224,7 +224,7 @@ pub struct Summary {
 
 /// Where the untouched copy of each pack is kept before its loops are replaced.
 pub fn backups_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("no hay carpeta de usuario")?;
+    let home = std::env::var_os("HOME").context("no home folder")?;
     Ok(PathBuf::from(home).join("Library/Application Support/Looper Pack Maker/originals"))
 }
 
@@ -273,7 +273,7 @@ fn build(draft: &Draft, staging: &Path, id: &str, cover: &[u8]) -> Result<Summar
         tracks.push(IndexTrack { category: track.category.clone(), samples });
     }
     if summary.included == 0 {
-        bail!("no hay loops a tempo para guardar");
+        bail!("no on-tempo loops to save");
     }
     let index = Index {
         name: draft.name.trim().to_string(),
@@ -293,30 +293,30 @@ fn build(draft: &Draft, staging: &Path, id: &str, cover: &[u8]) -> Result<Summar
 /// downloaded packs. The original is copied to `backups` first (once) so it can be restored.
 pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result<Summary> {
     if draft.name.trim().is_empty() {
-        bail!("ponle nombre al pack");
+        bail!("give the pack a name");
     }
     if target.own {
-        bail!("elige uno de los packs de djay como destino");
+        bail!("choose one of djay's packs as the target");
     }
     if (draft.bpm - target.bpm).abs() > 0.01 {
-        bail!("el BPM debe ser el del pack destino ({})", target.bpm);
+        bail!("the BPM must match the target pack ({})", target.bpm);
     }
     let backup = backups.join(&target.id);
     if !backup.exists() {
         std::fs::create_dir_all(backups)?;
         let tmp = backups.join(format!(".{}.tmp", target.id));
         let _ = std::fs::remove_dir_all(&tmp);
-        copy_dir(&target.dir, &tmp).context("no se pudo respaldar el pack original")?;
+        copy_dir(&target.dir, &tmp).context("could not back up the original pack")?;
         std::fs::rename(&tmp, &backup)?;
     }
     let cover = match &draft.image {
         Some(path) => cover(Some(path))?,
         None => std::fs::read(backup.join("image.jpg")).or_else(|_| cover(None))?,
     };
-    let parent = target.dir.parent().context("carpeta de packs no válida")?;
+    let parent = target.dir.parent().context("invalid packs folder")?;
     let staging = parent.join(format!(".{}.tmp", target.id));
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).with_context(|| format!("no se pudo escribir en {}", parent.display()))?;
+    std::fs::create_dir_all(&staging).with_context(|| format!("could not write to {}", parent.display()))?;
     let summary = match build(draft, &staging, &target.id, &cover) {
         Ok(summary) => summary,
         Err(e) => {
@@ -332,9 +332,9 @@ pub fn install_over(draft: &Draft, target: &Installed, backups: &Path) -> Result
 pub fn restore(target: &Installed, backups: &Path) -> Result<()> {
     let backup = backups.join(&target.id);
     if !backup.exists() {
-        bail!("no hay respaldo de este pack");
+        bail!("there is no backup of this pack");
     }
-    let parent = target.dir.parent().context("carpeta de packs no válida")?;
+    let parent = target.dir.parent().context("invalid packs folder")?;
     let staging = parent.join(format!(".{}.tmp", target.id));
     let _ = std::fs::remove_dir_all(&staging);
     copy_dir(&backup, &staging)?;
@@ -350,7 +350,7 @@ fn swap(staging: &Path, dir: &Path) -> Result<()> {
         dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
     ));
     let _ = std::fs::remove_dir_all(&old);
-    std::fs::rename(dir, &old).with_context(|| format!("no se pudo reemplazar {}", dir.display()))?;
+    std::fs::rename(dir, &old).with_context(|| format!("could not replace {}", dir.display()))?;
     if let Err(e) = std::fs::rename(staging, dir) {
         let _ = std::fs::rename(&old, dir);
         return Err(e.into());
@@ -380,7 +380,7 @@ fn clean_file_name(name: &str) -> String {
 fn cover(path: Option<&Path>) -> Result<Vec<u8>> {
     let image = match path {
         Some(path) => image::open(path)
-            .with_context(|| format!("no se pudo abrir la imagen {}", path.display()))?
+            .with_context(|| format!("could not open the image {}", path.display()))?
             .resize_to_fill(512, 512, image::imageops::FilterType::Lanczos3)
             .to_rgb8(),
         None => image::RgbImage::from_fn(512, 512, |x, y| {
@@ -407,8 +407,8 @@ pub struct Installed {
 
 /// Loop names and files of an installed pack, by track, for listening to it.
 pub fn pack_loops(dir: &Path) -> Result<Vec<(String, Vec<(String, PathBuf)>)>> {
-    let index: Index = serde_json::from_slice(&std::fs::read(dir.join("index.json")).context("falta index.json")?)
-        .context("index.json no válido")?;
+    let index: Index = serde_json::from_slice(&std::fs::read(dir.join("index.json")).context("index.json is missing")?)
+        .context("invalid index.json")?;
     Ok(index
         .tracks
         .into_iter()
@@ -427,7 +427,7 @@ pub fn list_installed() -> Result<Vec<Installed>> {
     let dir = content_packs_dir()?;
     let backups = backups_dir()?;
     let mut packs = Vec::new();
-    for entry in std::fs::read_dir(&dir).with_context(|| format!("no se pudo leer {}", dir.display()))?.flatten() {
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("could not read {}", dir.display()))?.flatten() {
         let id = entry.file_name().to_string_lossy().to_string();
         if !id.starts_with("looper-pack-") {
             continue;
@@ -450,14 +450,14 @@ pub fn list_installed() -> Result<Vec<Installed>> {
 /// Moves a separate-folder pack (which djay ignores) to the Trash.
 pub fn delete(pack: &Installed) -> Result<()> {
     if !pack.own {
-        bail!("solo se pueden borrar packs creados con esta app");
+        bail!("only packs made with this app can be deleted");
     }
-    trash::delete(&pack.dir).map_err(|e| anyhow::anyhow!("no se pudo mover a la Papelera: {e}"))
+    trash::delete(&pack.dir).map_err(|e| anyhow::anyhow!("could not move to the Trash: {e}"))
 }
 
 /// Saves a pack folder as a `.zip` (the folder at the root of the archive).
 pub fn export_zip(dir: &Path, target: &Path) -> Result<()> {
-    let id = dir.file_name().context("carpeta sin nombre")?.to_string_lossy().to_string();
+    let id = dir.file_name().context("folder without a name")?.to_string_lossy().to_string();
     let file = std::fs::File::create(target)?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -496,8 +496,8 @@ pub fn open_zip(source: &Path) -> Result<Opened> {
         entry.read_to_end(&mut bytes)?;
         files.insert(name, bytes);
     }
-    let index: Index = serde_json::from_slice(files.get("index.json").context("el .zip no tiene index.json")?)
-        .context("index.json no válido")?;
+    let index: Index = serde_json::from_slice(files.get("index.json").context("the .zip has no index.json")?)
+        .context("invalid index.json")?;
     let tmp = std::env::temp_dir().join("looper-pack-maker-open");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
