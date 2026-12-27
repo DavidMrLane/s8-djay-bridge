@@ -58,7 +58,7 @@ pub fn spawn() -> (Sender<Request>, Receiver<(usize, String, Vec<u8>)>) {
 /// rather than depend on their layout, this takes the rows that mention the title, pulls every
 /// file path or `file://` URL out of them and keeps the first audio file that exists, preferring
 /// rows that also mention the artist.
-fn find_audio_file(title: &str, artist: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn find_audio_file(title: &str, artist: Option<&str>) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let database = PathBuf::from(home).join(DATABASE);
     let query = format!(

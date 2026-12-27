@@ -113,6 +113,8 @@ pub struct ScreenState {
     looper_images: HashMap<String, Image>,
     /// Decks C/D beat grids from djay's analysis files.
     pub performer_grids: [Option<Arc<Grid>>; 4],
+    /// Decks C/D whole-track waveforms computed from the audio file, with the track's title.
+    pub file_overviews: [Option<(String, Arc<Vec<(u8, u8)>>)>; 4],
 }
 
 pub enum ControllerScreens {
@@ -165,6 +167,7 @@ impl Default for ScreenState {
             looper_pack_picker: [None; 2],
             looper_images: HashMap::new(),
             performer_grids: std::array::from_fn(|_| None),
+            file_overviews: std::array::from_fn(|_| None),
         }
     }
 }
@@ -769,6 +772,10 @@ impl ScreenState {
                         .as_ref()
                         .filter(|grid| deck.title.as_deref() == Some(grid.title.as_str()))
                         .map(|grid| grid.as_ref()),
+                    self.file_overviews[index]
+                        .as_ref()
+                        .filter(|(title, _)| deck.title.as_deref() == Some(title.as_str()))
+                        .map(|(_, columns)| columns.as_slice()),
                 );
                 if let Some(mode) = self.deck_adjustment[i] {
                     let (label, offset) = match mode {

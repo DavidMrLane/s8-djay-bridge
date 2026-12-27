@@ -37,6 +37,7 @@ pub(super) fn draw_deck(
     detail_seconds: f64,
     comment: Option<&str>,
     grid: Option<&Grid>,
+    file_overview: Option<&[(u8, u8)]>,
 ) {
     let accent = if index % 2 == 0 {
         Color::from_rgb(255, 157, 46)
@@ -197,8 +198,12 @@ pub(super) fn draw_deck(
     }
     if d.overview_waveform.is_none() && d.title.is_some() {
         // djay often sends C/D a blank or partial overview; its analysis file has the whole one.
-        match grid.filter(|grid| !grid.overview.is_empty()) {
-            Some(grid) => draw_analysis_overview(canvas, &grid.overview, accent),
+        let whole = grid
+            .map(|grid| grid.overview.as_slice())
+            .filter(|columns| !columns.is_empty())
+            .or(file_overview.filter(|columns| !columns.is_empty()));
+        match whole {
+            Some(columns) => draw_analysis_overview(canvas, columns, accent),
             None => draw_performer_overview(canvas, performer, performer_palette, d.duration, accent),
         }
     }

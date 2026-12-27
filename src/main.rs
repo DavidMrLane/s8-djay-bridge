@@ -2,6 +2,7 @@ mod beatgrid;
 mod controller;
 mod cover_art;
 mod deck_history;
+mod file_waveform;
 mod looper_pack;
 mod mapping;
 mod midi;

@@ -1,7 +1,7 @@
 //! Decks C/D details that the PERFORMER feed only partly sends: the track title (from the
 //! highlighted library row or djay's play history) and the beat grid (from djay's analysis).
 use super::*;
-use crate::{beatgrid, cover_art, deck_history};
+use crate::{beatgrid, cover_art, deck_history, file_waveform};
 use std::sync::mpsc;
 
 pub(super) struct DecksCdState {
@@ -22,6 +22,8 @@ pub(super) struct DecksCdState {
     cover_replies: mpsc::Receiver<(usize, String, Vec<u8>)>,
     /// Title whose embedded cover was last asked for, per deck.
     cover_requested: [Option<String>; 4],
+    wave_requests: mpsc::Sender<file_waveform::Request>,
+    wave_replies: mpsc::Receiver<(usize, String, Vec<(u8, u8)>)>,
 }
 
 impl Default for DecksCdState {
@@ -29,6 +31,7 @@ impl Default for DecksCdState {
         let (history_tx, history_rx) = mpsc::channel();
         let (grid_requests, grid_replies) = beatgrid::spawn();
         let (cover_requests, cover_replies) = cover_art::spawn();
+        let (wave_requests, wave_replies) = file_waveform::spawn();
         Self {
             highlighted_row: None,
             loaded_title: [false; 4],
@@ -43,6 +46,8 @@ impl Default for DecksCdState {
             cover_requests,
             cover_replies,
             cover_requested: std::array::from_fn(|_| None),
+            wave_requests,
+            wave_replies,
         }
     }
 }
@@ -133,14 +138,26 @@ impl Bridge {
             if title != self.decks_cd.grid_requested[deck] {
                 self.decks_cd.grid_requested[deck] = title.clone();
                 self.ui.performer_grids[deck] = None;
+                self.ui.file_overviews[deck] = None;
                 if let Some(title) = title.filter(|title| !title.is_empty()) {
                     let artist = self.ui.decks[deck].artist.clone();
+                    // The whole-track waveform from the audio file, for when djay sends none.
+                    let _ = self.decks_cd.wave_requests.send(file_waveform::Request {
+                        deck,
+                        title: title.clone(),
+                        artist: artist.clone(),
+                    });
                     let _ = self.decks_cd.grid_requests.send(beatgrid::Request {
                         deck,
                         title,
                         artist,
                     });
                 }
+            }
+        }
+        while let Ok((deck, title, columns)) = self.decks_cd.wave_replies.try_recv() {
+            if self.decks_cd.grid_requested[deck].as_deref() == Some(title.as_str()) {
+                self.ui.file_overviews[deck] = Some((title, std::sync::Arc::new(columns)));
             }
         }
         while let Ok((deck, grid)) = self.decks_cd.grid_replies.try_recv() {
