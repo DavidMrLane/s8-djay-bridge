@@ -9,10 +9,130 @@ use pack::{CATEGORIES, Fit, Loop, SLOTS, TRACKS, Track};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-const CELL: Vec2 = Vec2::new(132.0, 46.0);
-const GAP: f32 = 8.0;
-/// Height of the controls above the grid.
+/// Loop cell height; the width follows the window so the 8 tracks fill it.
+const CELL_H: f32 = 52.0;
+const GAP: f32 = 10.0;
+/// Window edge margin.
+const MARGIN: f32 = 20.0;
+/// Height of push buttons and fields.
 const ROW: f32 = 28.0;
+
+/// macOS dark appearance colours.
+mod theme {
+    use eframe::egui::Color32;
+    pub const WINDOW: Color32 = Color32::from_rgb(30, 30, 32);
+    pub const BAR: Color32 = Color32::from_rgb(38, 38, 41);
+    pub const CARD: Color32 = Color32::from_rgb(40, 40, 43);
+    pub const CARD_STROKE: Color32 = Color32::from_rgb(56, 56, 60);
+    pub const CONTROL: Color32 = Color32::from_rgb(64, 64, 68);
+    pub const CONTROL_HOVER: Color32 = Color32::from_rgb(76, 76, 80);
+    pub const CONTROL_ACTIVE: Color32 = Color32::from_rgb(92, 92, 97);
+    pub const FIELD: Color32 = Color32::from_rgb(24, 24, 26);
+    pub const TEXT: Color32 = Color32::from_rgb(236, 236, 241);
+    pub const SECONDARY: Color32 = Color32::from_rgb(150, 150, 157);
+    pub const ACCENT: Color32 = Color32::from_rgb(10, 132, 255);
+    pub const EMPTY: Color32 = Color32::from_rgb(36, 36, 39);
+    pub const EMPTY_STROKE: Color32 = Color32::from_rgb(50, 50, 54);
+}
+
+/// System font (SF Pro) where available, macOS-like dark visuals and spacing.
+fn setup_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for path in ["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/SFNSText.ttf"] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert("system".into(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "system".into());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+    ctx.style_mut(|style| {
+        use egui::{FontFamily::Proportional, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, FontId::new(11.0, Proportional)),
+            (TextStyle::Body, FontId::new(13.0, Proportional)),
+            (TextStyle::Button, FontId::new(13.0, Proportional)),
+            (TextStyle::Heading, FontId::new(15.0, Proportional)),
+            (TextStyle::Monospace, FontId::new(12.0, egui::FontFamily::Monospace)),
+        ]
+        .into();
+        let v = &mut style.visuals;
+        *v = egui::Visuals::dark();
+        v.panel_fill = theme::WINDOW;
+        v.window_fill = theme::CARD;
+        v.window_stroke = Stroke::new(1.0_f32, theme::CARD_STROKE);
+        v.window_corner_radius = CornerRadius::same(10);
+        v.extreme_bg_color = theme::FIELD;
+        v.override_text_color = Some(theme::TEXT);
+        v.selection.bg_fill = theme::ACCENT;
+        v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        v.hyperlink_color = theme::ACCENT;
+        let radius = CornerRadius::same(6);
+        for (w, fill) in [
+            (&mut v.widgets.inactive, theme::CONTROL),
+            (&mut v.widgets.hovered, theme::CONTROL_HOVER),
+            (&mut v.widgets.active, theme::CONTROL_ACTIVE),
+            (&mut v.widgets.open, theme::CONTROL_HOVER),
+        ] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.corner_radius = radius;
+            w.bg_stroke = Stroke::NONE;
+            w.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+            w.expansion = 0.0;
+        }
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, theme::CARD_STROKE);
+        v.widgets.noninteractive.corner_radius = radius;
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, theme::TEXT);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(74, 74, 78));
+        v.text_cursor.stroke = Stroke::new(2.0_f32, theme::ACCENT);
+        let sp = &mut style.spacing;
+        sp.item_spacing = Vec2::new(8.0, 8.0);
+        sp.button_padding = Vec2::new(12.0, 5.0);
+        sp.interact_size = Vec2::new(40.0, 24.0);
+        sp.combo_height = 400.0;
+        sp.window_margin = egui::Margin::same(16);
+    });
+}
+
+/// A regular-size toolbar push button.
+fn toolbar_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).min_size(Vec2::new(0.0, ROW)))
+}
+
+/// A rounded group box of a fixed size.
+fn card(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(theme::CARD)
+        .stroke(Stroke::new(1.0_f32, theme::CARD_STROKE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            let inner = Vec2::new(width - 30.0, height - 30.0);
+            let (rect, _) = ui.allocate_exact_size(inner, Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            add(&mut child);
+        });
+}
+
+fn section_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(15.0).strong());
+}
+
+/// A pack picture with rounded corners, or a placeholder.
+fn cover(ui: &mut egui::Ui, side: f32, cover: &Option<(PathBuf, Option<egui::TextureHandle>)>, empty: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    match cover {
+        Some((_, Some(texture))) => {
+            egui::Image::new(texture).corner_radius(CornerRadius::same(8)).paint_at(ui, rect);
+        }
+        _ => {
+            ui.painter().rect_filled(rect, CornerRadius::same(8), theme::EMPTY);
+            ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, theme::EMPTY_STROKE), egui::StrokeKind::Inside);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, empty, FontId::proportional(11.0), theme::SECONDARY);
+        }
+    }
+}
 /// Same track colours the S8 bridge uses for the Looper pads.
 const TRACK_COLORS: [[u8; 3]; TRACKS] =
     [[0, 0, 255], [32, 0, 255], [80, 0, 140], [255, 0, 192], [255, 0, 0], [255, 64, 0], [255, 224, 0], [0, 255, 0]];
@@ -22,8 +142,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Looper Pack Maker")
-            .with_inner_size([1188.0, 760.0])
-            .with_min_inner_size([1188.0, 600.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1040.0, 680.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -32,7 +152,8 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Looper Pack Maker",
         options,
-        Box::new(move |_| {
+        Box::new(move |cc| {
+            setup_style(&cc.egui_ctx);
             let mut app = App::new();
             app.refresh_packs();
             app.import(files);
@@ -75,6 +196,8 @@ struct App {
     own_cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// Asking whether djay may be closed for the install.
     confirm_close: bool,
+    /// Loop column width, set from the window width each frame.
+    cell_w: f32,
     /// Stretch loops at another tempo to the pack's.
     stretch: bool,
     tracks: Vec<Track>,
@@ -116,6 +239,7 @@ impl App {
             djay_cover: None,
             own_cover: None,
             confirm_close: false,
+            cell_w: 140.0,
             stretch: true,
             tracks: empty_tracks(),
             tray: Vec::new(),
@@ -520,7 +644,7 @@ impl App {
 
     /// One loop cell: drag source, drop target, click to select, double-click to listen.
     fn cell(&mut self, ui: &mut egui::Ui, place: Place, color: [u8; 3]) {
-        let (rect, response) = ui.allocate_exact_size(CELL, Sense::click_and_drag());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(self.cell_w, CELL_H), Sense::click_and_drag());
         let entry = self.get(place).cloned();
         if entry.is_some() {
             response.dnd_set_drag_payload(place);
@@ -545,11 +669,11 @@ impl App {
         }
         let painter = ui.painter_at(rect);
         let hovered_drop = response.dnd_hover_payload::<Place>().is_some();
-        let radius = CornerRadius::same(6);
+        let radius = CornerRadius::same(8);
         match &entry {
             None => {
-                painter.rect_filled(rect, radius, Color32::from_gray(38));
-                painter.text(rect.center(), Align2::CENTER_CENTER, "empty", FontId::proportional(12.0), Color32::from_gray(90));
+                painter.rect_filled(rect, radius, theme::EMPTY);
+                painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, theme::EMPTY_STROKE), egui::StrokeKind::Inside);
             }
             Some(entry) => {
                 let fit = pack::fit_loop(entry, self.bpm, self.stretch);
@@ -733,233 +857,252 @@ impl eframe::App for App {
             self.remove(place);
         }
 
-        egui::TopBottomPanel::top("pack").show(ctx, |ui| {
-            ui.add_space(8.0);
-            self.update_covers(ctx);
-            // Everything lines up with the loop grid below: widgets are 1, 2 or 3 loop columns wide.
-            // Left half: djay's pack (picture, name, BPM). Right half: yours (name, BPM, picture).
-            let span = |n: f32| n * CELL.x + (n - 1.0) * GAP;
-            let size = |n: f32| Vec2::new(span(n), ROW);
-            ui.spacing_mut().item_spacing = Vec2::splat(GAP);
-            let text_cell = |ui: &mut egui::Ui, n: f32, text: egui::RichText| {
-                ui.allocate_ui_with_layout(size(n), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.set_min_size(size(n));
-                    ui.add(egui::Label::new(text).truncate());
-                });
-            };
-            let target = self.target.as_ref().and_then(|id| self.packs.iter().find(|p| &p.id == id)).cloned();
-            ui.horizontal(|ui| {
-                let header = |ui: &mut egui::Ui, text: &str| {
-                    ui.allocate_ui_with_layout(Vec2::new(span(4.0), 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.set_min_size(Vec2::new(span(4.0), 16.0));
-                        ui.label(egui::RichText::new(text).small().strong().color(Color32::from_gray(150)));
-                    });
-                };
-                header(ui, "DJAY PACK (TARGET)");
-                header(ui, "YOUR PACK");
-            });
-            let height = 3.0 * ROW + 2.0 * GAP;
-            ui.horizontal(|ui| {
-                // Column 1: djay's picture.
-                let (slot, _) = ui.allocate_exact_size(Vec2::new(CELL.x, height), Sense::hover());
-                draw_cover(ui, slot, height, &self.djay_cover, "No pack");
-                // Columns 2–4: which djay pack, its name and tempo.
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let targets: Vec<(String, String, f64)> =
-                            self.packs.iter().filter(|p| !p.own).map(|p| (p.id.clone(), p.name.clone(), p.bpm)).collect();
-                        let current = target.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Target pack…".into());
-                        ui.allocate_ui_with_layout(size(2.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    egui::ComboBox::from_id_salt("target").width(span(2.0)).height(480.0).selected_text(current).show_ui(ui, |ui| {
-                                            for (id, name, bpm) in &targets {
-                                                let modified = self.packs.iter().any(|p| &p.id == id && p.modified);
-                                                let label = if modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
-                                                if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
-                                                    self.target = Some(id.clone());
-                                                    self.bpm = *bpm;
-                                                }
-                                            }
-                                            // The rest of djay's catalogue: shown so you know what exists. djay only plays
-                                            // packs it has installed, so these have to be downloaded in djay first.
-                                            let missing: Vec<&pack::CatalogPack> =
-                                                self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
-                                            if !missing.is_empty() {
-                                                ui.separator();
-                                                ui.label(egui::RichText::new("Not downloaded · download them in djay to use them").small().weak());
-                                                for c in missing {
-                                                    let access = if c.is_free() { "free" } else { "subscription" };
-                                                    ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
-                                                }
-                                            }
-                                        });
-                        });
-                        if ui.add_enabled_ui(target.is_some(), |ui| ui.add_sized(size(1.0), egui::Button::new("Listen…"))).inner.clicked()
-                            && let Some(id) = self.target.clone()
-                        {
-                            self.view_pack(&id);
-                        }
-                    });
-                    ui.horizontal(|ui| match &target {
-                        Some(t) => {
-                            text_cell(ui, 2.0, egui::RichText::new(&t.name).strong().size(16.0));
-                            text_cell(ui, 1.0, egui::RichText::new(format!("{} BPM", t.bpm)).size(16.0));
-                        }
-                        None => text_cell(ui, 3.0, egui::RichText::new("Choose the djay pack your loops go into").weak()),
-                    });
-                    ui.horizontal(|ui| {
-                        let mut info = Vec::new();
-                        if target.as_ref().is_some_and(|t| t.modified) {
-                            info.push("has your loops (Restore in My packs)".to_string());
-                        }
-                        if !self.catalog.is_empty() {
-                            let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
-                            info.push(format!("{installed} of {} djay packs downloaded", self.catalog.len()));
-                        }
-                        text_cell(ui, 3.0, egui::RichText::new(info.join(" · ")).small().weak());
-                    });
-                });
-                // Columns 5–7: your pack's name, tempo and picture.
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized(size(3.0), egui::TextEdit::singleline(&mut self.name).hint_text("New pack name"));
-                    });
-                    ui.horizontal(|ui| {
-                        let bpm = if target.is_some() { format!("{} BPM", self.bpm.round()) } else { "— BPM".into() };
-                        text_cell(ui, 1.0, egui::RichText::new(bpm).size(16.0));
-                        if ui.add_sized(size(1.0), egui::Button::new("Image…")).clicked()
-                            && let Some(path) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png"]).pick_file()
-                        {
-                            self.image = Some(path);
-                        }
-                        let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
-                        text_cell(ui, 1.0, egui::RichText::new(image.unwrap_or_else(|| "djay's picture".into())).small().weak());
-                    });
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(size(3.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_min_size(size(3.0));
-                            ui.checkbox(&mut self.stretch, "Stretch loops to pack tempo")
-                                .on_hover_text("Loops at another tempo (from their tags, file name or length) are sped up or slowed down to the pack's tempo, keeping their pitch.");
-                        });
-                    });
-                });
-                // Column 8: your picture.
-                let (slot, _) = ui.allocate_exact_size(Vec2::new(CELL.x, height), Sense::hover());
-                draw_cover(ui, slot, height, &self.own_cover, "No image");
-            });
-            ui.add_space(4.0);
-            // Row 3: actions, one loop column each; Install sits last, over track 8.
-            ui.horizontal(|ui| {
-                let button = |ui: &mut egui::Ui, text: &str| ui.add_sized(size(1.0), egui::Button::new(text)).clicked();
-                if button(ui, "Add loops…")
-                    && let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
-                {
-                    self.import(paths);
-                }
-                if button(ui, "Sort by name") {
-                    self.reorder();
-                }
-                if button(ui, "Clear") {
-                    self.stop();
-                    self.tracks = empty_tracks();
-                    self.tray.clear();
-                    self.selected = None;
-                    self.manual = false;
-                }
-                if button(ui, "Open .zip…")
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Pack", &["zip"]).pick_file()
-                {
-                    self.open_pack(&path);
-                }
-                if button(ui, "My packs") {
-                    self.packs_open = true;
-                    self.refresh_packs();
-                }
-                ui.add_space(span(1.0) + GAP);
-                let install = egui::Button::new(egui::RichText::new("Install").strong()).fill(Color32::from_rgb(40, 110, 200));
-                if ui.add_enabled_ui(!self.busy, |ui| ui.add_sized(size(1.0), install)).inner.clicked() {
-                    self.install();
-                }
-            });
-            ui.add_space(8.0);
-        });
+        // The 8 track columns fill the window width.
+        self.cell_w = ((ctx.screen_rect().width() - 2.0 * MARGIN - 7.0 * GAP) / 8.0).max(110.0).floor();
+        let cw = self.cell_w;
+        let span = |n: f32| n * cw + (n - 1.0) * GAP;
+        let target = self.target.as_ref().and_then(|id| self.packs.iter().find(|p| &p.id == id)).cloned();
+        self.update_covers(ctx);
 
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let selected = self.selected.and_then(|p| self.get(p).map(|l| (p, l.name.clone(), l.seconds())));
-                let enabled = selected.is_some();
-                let playing = selected.as_ref().is_some_and(|(p, ..)| self.playing == Some(*p));
-                if ui
-                    .add_enabled_ui(enabled, |ui| {
-                        ui.add_sized([110.0, 26.0], egui::Button::new(if playing { "■ Stop" } else { "▶ Listen" }))
-                    })
-                    .inner
-                    .clicked()
-                    && let Some((place, ..)) = &selected
-                {
-                    self.toggle_play(*place);
-                }
-                if ui.add_enabled_ui(enabled, |ui| ui.add_sized([110.0, 26.0], egui::Button::new("Remove"))).inner.clicked()
-                    && let Some((place, ..)) = &selected
-                {
-                    self.remove(*place);
-                }
-                if let Some((_, name, seconds)) = &selected {
-                    ui.label(format!("{name} · {seconds:.3} s"));
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(&self.status);
-            ui.add_space(6.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::TopBottomPanel::top("pack")
+            .frame(egui::Frame::NONE.fill(theme::WINDOW).inner_margin(egui::Margin { left: MARGIN as i8, right: MARGIN as i8, top: 14, bottom: 16 }))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                // Toolbar: what you do with loops on the left, pack files on the right.
                 ui.horizontal(|ui| {
-                    for t in 0..TRACKS {
-                        ui.vertical(|ui| {
-                            ui.set_width(CELL.x);
-                            let [r, g, b] = TRACK_COLORS[t];
-                            let (strip, _) = ui.allocate_exact_size(Vec2::new(CELL.x, 4.0), Sense::hover());
-                            ui.painter().rect_filled(strip, CornerRadius::same(2), Color32::from_rgb(r, g, b));
-                            ui.add_sized(
-                                [CELL.x, 24.0],
-                                egui::TextEdit::singleline(&mut self.tracks[t].label).hint_text(format!("Track {}", t + 1)),
-                            );
-                            egui::ComboBox::from_id_salt(("category", t))
-                                .width(CELL.x)
-                                .selected_text(self.tracks[t].category.clone())
-                                .show_ui(ui, |ui| {
-                                    for category in CATEGORIES {
-                                        ui.selectable_value(&mut self.tracks[t].category, category.to_string(), category);
+                    if toolbar_button(ui, "Add Loops…").clicked()
+                        && let Some(paths) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
+                    {
+                        self.import(paths);
+                    }
+                    if toolbar_button(ui, "Sort by Name").clicked() {
+                        self.reorder();
+                    }
+                    if toolbar_button(ui, "Clear").clicked() {
+                        self.stop();
+                        self.tracks = empty_tracks();
+                        self.tray.clear();
+                        self.selected = None;
+                        self.manual = false;
+                    }
+                    // Pack files on the right.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if toolbar_button(ui, "My Packs…").clicked() {
+                            self.packs_open = true;
+                            self.refresh_packs();
+                        }
+                        if toolbar_button(ui, "Open Pack…").on_hover_text("Open a pack exported as .zip").clicked()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Pack", &["zip"]).pick_file()
+                        {
+                            self.open_pack(&path);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let card_height = 158.0;
+                ui.horizontal_top(|ui| {
+                    // djay's pack: the one your loops go into.
+                    card(ui, span(4.0), card_height, |ui| {
+                        ui.horizontal_top(|ui| {
+                            cover(ui, 118.0, &self.djay_cover, "No pack");
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                section_title(ui, "djay Pack");
+                                let width = ui.available_width();
+                                let current = target.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Choose a pack…".into());
+                                let targets: Vec<(String, String, f64, bool)> = self
+                                    .packs
+                                    .iter()
+                                    .filter(|p| !p.own)
+                                    .map(|p| (p.id.clone(), p.name.clone(), p.bpm, p.modified))
+                                    .collect();
+                                egui::ComboBox::from_id_salt("target").width(width).height(480.0).selected_text(current).show_ui(ui, |ui| {
+                                    for (id, name, bpm, modified) in &targets {
+                                        let label = if *modified { format!("{name} · {bpm} BPM · changed") } else { format!("{name} · {bpm} BPM") };
+                                        if ui.selectable_label(self.target.as_ref() == Some(id), label).clicked() {
+                                            self.target = Some(id.clone());
+                                            self.bpm = *bpm;
+                                        }
+                                    }
+                                    // The rest of djay's catalogue: shown so you know what exists. djay only plays
+                                    // packs it has installed, so these have to be downloaded in djay first.
+                                    let missing: Vec<&pack::CatalogPack> =
+                                        self.catalog.iter().filter(|c| !self.packs.iter().any(|p| p.id == c.id)).collect();
+                                    if !missing.is_empty() {
+                                        ui.separator();
+                                        ui.label(egui::RichText::new("Not downloaded · get them in djay first").small().color(theme::SECONDARY));
+                                        for c in missing {
+                                            let access = if c.is_free() { "free" } else { "subscription" };
+                                            ui.add_enabled(false, egui::Label::new(format!("{} · {} BPM · {access}", c.name, c.bpm)));
+                                        }
                                     }
                                 });
-                            for s in 0..SLOTS {
-                                self.cell(ui, Place::Grid(t, s), TRACK_COLORS[t]);
+                                match &target {
+                                    Some(t) => {
+                                        ui.label(egui::RichText::new(format!("{} BPM", t.bpm)).size(15.0));
+                                        let mut info = Vec::new();
+                                        if t.modified {
+                                            info.push("Has your loops".to_string());
+                                        }
+                                        if !self.catalog.is_empty() {
+                                            let installed = self.catalog.iter().filter(|c| self.packs.iter().any(|p| p.id == c.id)).count();
+                                            info.push(format!("{installed} of {} packs downloaded", self.catalog.len()));
+                                        }
+                                        ui.label(egui::RichText::new(info.join(" · ")).small().color(theme::SECONDARY));
+                                    }
+                                    None => {
+                                        ui.label(egui::RichText::new("Your loops replace the loops of one of djay's packs.").small().color(theme::SECONDARY));
+                                    }
+                                }
+                                if ui.add_enabled(target.is_some(), egui::Button::new("Listen…")).clicked()
+                                    && let Some(id) = self.target.clone()
+                                {
+                                    self.view_pack(&id);
+                                }
+                            });
+                        });
+                    });
+                    // Your pack: what djay's pack will hold.
+                    card(ui, span(4.0), card_height, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let width = ui.available_width() - 118.0 - GAP;
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                section_title(ui, "Your Pack");
+                                ui.add_sized([width, 26.0], egui::TextEdit::singleline(&mut self.name).hint_text("Pack name").margin(egui::vec2(8.0, 5.0)));
+                                ui.horizontal(|ui| {
+                                    let bpm = if target.is_some() { format!("{} BPM", self.bpm.round()) } else { "— BPM".into() };
+                                    ui.label(egui::RichText::new(bpm).size(15.0));
+                                    ui.checkbox(&mut self.stretch, "Stretch loops to this tempo")
+                                        .on_hover_text("Loops at another tempo (from their tags, file name or length) are sped up or slowed down to the pack's tempo, keeping their pitch.");
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Choose Image…").clicked()
+                                        && let Some(path) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png"]).pick_file()
+                                    {
+                                        self.image = Some(path);
+                                    }
+                                    if self.image.is_some() && ui.button("Use djay's").clicked() {
+                                        self.image = None;
+                                    }
+                                    // The default action at the right, like a dialog's default button.
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let install = egui::Button::new(egui::RichText::new("Install in djay").strong().color(Color32::WHITE))
+                                            .fill(theme::ACCENT);
+                                        if ui.add_enabled_ui(!self.busy, |ui| ui.add_sized([128.0, ROW], install)).inner.clicked() {
+                                            self.install();
+                                        }
+                                        let image = self.image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                            ui.add(egui::Label::new(egui::RichText::new(image.unwrap_or_else(|| "djay's picture".into())).small().color(theme::SECONDARY)).truncate());
+                                        });
+                                    });
+                                });
+                            });
+                            cover(ui, 118.0, &self.own_cover, "No image");
+                        });
+                    });
+                });
+            });
+
+        egui::TopBottomPanel::bottom("status")
+            .frame(egui::Frame::NONE.fill(theme::BAR).inner_margin(egui::Margin {
+                left: MARGIN as i8,
+                right: MARGIN as i8,
+                top: 8,
+                bottom: 8,
+            }))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let selected = self.selected.and_then(|p| self.get(p).map(|l| (p, l.name.clone(), l.seconds())));
+                    let enabled = selected.is_some();
+                    let playing = selected.as_ref().is_some_and(|(p, ..)| self.playing == Some(*p));
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(if playing { "Stop" } else { "Play" }).min_size(Vec2::new(72.0, 24.0)))
+                        .clicked()
+                        && let Some((place, ..)) = &selected
+                    {
+                        self.toggle_play(*place);
+                    }
+                    if ui.add_enabled(enabled, egui::Button::new("Remove").min_size(Vec2::new(72.0, 24.0))).clicked()
+                        && let Some((place, ..)) = &selected
+                    {
+                        self.remove(*place);
+                    }
+                    let info = match &selected {
+                        Some((_, name, seconds)) => format!("{name} · {seconds:.2} s"),
+                        None => "Select a loop to play it (Space) or remove it (Delete)".into(),
+                    };
+                    ui.label(egui::RichText::new(info).color(theme::SECONDARY));
+                });
+                if !self.status.is_empty() {
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new(&self.status).small()).wrap());
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::WINDOW).inner_margin(egui::Margin {
+                left: MARGIN as i8,
+                right: MARGIN as i8,
+                top: 4,
+                bottom: 12,
+            }))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                    ui.horizontal(|ui| {
+                        for t in 0..TRACKS {
+                            ui.vertical(|ui| {
+                                ui.set_width(cw);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                let [r, g, b] = TRACK_COLORS[t];
+                                let (strip, _) = ui.allocate_exact_size(Vec2::new(cw, 3.0), Sense::hover());
+                                ui.painter().rect_filled(strip, CornerRadius::same(2), Color32::from_rgb(r, g, b));
+                                ui.add_sized(
+                                    [cw, 24.0],
+                                    egui::TextEdit::singleline(&mut self.tracks[t].label)
+                                        .hint_text(format!("Track {}", t + 1))
+                                        .margin(egui::vec2(6.0, 4.0)),
+                                );
+                                egui::ComboBox::from_id_salt(("category", t))
+                                    .width(cw)
+                                    .selected_text(self.tracks[t].category.clone())
+                                    .show_ui(ui, |ui| {
+                                        for category in CATEGORIES {
+                                            ui.selectable_value(&mut self.tracks[t].category, category.to_string(), category);
+                                        }
+                                    });
+                                ui.add_space(2.0);
+                                ui.spacing_mut().item_spacing.y = GAP;
+                                for s in 0..SLOTS {
+                                    self.cell(ui, Place::Grid(t, s), TRACK_COLORS[t]);
+                                }
+                            });
+                        }
+                    });
+                    // Loops that didn't fit on the grid (more than 48, or too many for one kind of
+                    // track) wait here; the row only shows while there are any.
+                    if !self.tray.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(format!("Not on the grid ({}) — drag them into a slot", self.tray.len()))
+                                .color(theme::SECONDARY),
+                        );
+                    }
+                    let width = ui.available_width();
+                    let per_row = ((width + GAP) / (cw + GAP)).floor().max(1.0) as usize;
+                    let count = if self.tray.is_empty() { 0 } else { self.tray.len() + 1 };
+                    for row in 0..count.div_ceil(per_row) {
+                        ui.horizontal(|ui| {
+                            for i in row * per_row..((row + 1) * per_row).min(count) {
+                                self.cell(ui, Place::Tray(i), [90, 90, 90]);
                             }
                         });
                     }
                 });
-                // Loops that didn't fit on the grid (more than 48, or too many for one kind of
-                // track) wait here; the row only shows while there are any.
-                if !self.tray.is_empty() {
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.label(format!("Not on the grid ({}) — drag them into a slot", self.tray.len()));
-                }
-                let width = ui.available_width();
-                let per_row = ((width + GAP) / (CELL.x + GAP)).floor().max(1.0) as usize;
-                let count = if self.tray.is_empty() { 0 } else { self.tray.len() + 1 };
-                for row in 0..count.div_ceil(per_row) {
-                    ui.horizontal(|ui| {
-                        for i in row * per_row..((row + 1) * per_row).min(count) {
-                            self.cell(ui, Place::Tray(i), [90, 90, 90]);
-                        }
-                    });
-                }
             });
-        });
 
         if self.confirm_close && !self.busy {
             let mut choice = None;
@@ -1016,17 +1159,6 @@ fn load_cover(ctx: &egui::Context, slot: &mut Option<(PathBuf, Option<egui::Text
         });
         (path, texture)
     });
-}
-
-/// Draws a pack picture (or an empty square) centred in `slot`.
-fn draw_cover(ui: &egui::Ui, slot: egui::Rect, side: f32, cover: &Option<(PathBuf, Option<egui::TextureHandle>)>, empty: &str) {
-    let rect = egui::Rect::from_center_size(slot.center(), Vec2::splat(side));
-    if let Some((_, Some(texture))) = cover {
-        ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-    } else {
-        ui.painter().rect_filled(rect, 4.0, Color32::from_gray(40));
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, empty, FontId::proportional(11.0), Color32::from_gray(110));
-    }
 }
 
 fn djay_running() -> bool {
