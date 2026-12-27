@@ -76,7 +76,7 @@ pub fn spawn() -> (Sender<Request>, Receiver<(usize, Arc<Grid>)>) {
             }
             match path.and_then(|path| load(&path, &request.title)) {
                 Some(grid) => {
-                    tracing::debug!(target: "s8_beatgrid", deck = request.deck + 1, title = %request.title, beats = grid.beats.len(), "Loaded djay beat grid");
+                    eprintln!("djay analysis for deck {}: {} ({} beats, overview: {})", request.deck + 1, request.title, grid.beats.len(), if grid.overview.is_empty() { "none" } else { "yes" });
                     if grid_tx.send((request.deck, Arc::new(grid))).is_err() {
                         return;
                     }
