@@ -35,6 +35,7 @@ pub(super) fn draw_deck(
     performer: &performer::DeckDisplay,
     performer_palette: Option<&[[u8; 3]; 256]>,
     detail_seconds: f64,
+    detail_position: Option<f64>,
     comment: Option<&str>,
 ) {
     let accent = if index % 2 == 0 {
@@ -220,8 +221,9 @@ pub(super) fn draw_deck(
         );
         elapsed
     } else {
-        draw_detail(canvas, d, detail_seconds);
-        elapsed_seconds.unwrap_or(0.0)
+        let elapsed = detail_position.or(elapsed_seconds).unwrap_or(0.0);
+        draw_detail(canvas, d, detail_seconds, elapsed);
+        elapsed
     };
     let detail_x =
         |seconds: f64| SCREEN_W / 2.0 + ((seconds - elapsed) / detail_seconds) as f32 * SCREEN_W;

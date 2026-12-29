@@ -17,11 +17,14 @@ pub(super) fn waveform_paint(color: Color) -> Paint {
             let effect = RuntimeEffect::make_for_color_filter(
                 "
                 half4 main(half4 rgba) {
+                    if (rgba.a == 0.0) return rgba;
+                    rgba.rgb /= rgba.a;
                     half weight = smoothstep(0.04, 0.23, rgba.r - rgba.b)
                                 * smoothstep(0.12, 0.35, rgba.r - rgba.g);
                     rgba.b -= 0.85 * weight * max(rgba.b - rgba.g, 0.0);
                     half green = smoothstep(0.08, 0.30, rgba.g - max(rgba.r, rgba.b));
                     rgba.rb *= 1.0 - 0.35 * green;
+                    rgba.rgb *= rgba.a;
                     return rgba;
                 }
                 ",

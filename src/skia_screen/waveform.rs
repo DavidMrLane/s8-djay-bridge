@@ -66,6 +66,12 @@ pub(super) fn draw_performer_overview(
     }
 }
 
+// Round track coordinates and scroll separately. Adjacent bars share an
+// edge, and scrolling translates the same pixels without changing coverage.
+fn screen_edge(track_position: f64, origin: f64, scale: f64) -> f32 {
+    ((track_position * scale).round() - (origin * scale).round()) as f32
+}
+
 pub(super) fn draw_performer_detail(
     canvas: &Canvas,
     deck: &performer::DeckDisplay,
@@ -76,8 +82,8 @@ pub(super) fn draw_performer_detail(
     accent: Color,
 ) {
     let first_ms = (elapsed - seconds / 2.0) * 1000.0;
-    let width = (performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64 / (seconds * 1000.0)
-        * f64::from(SCREEN_W)) as f32;
+    let scale = f64::from(SCREEN_W) / (seconds * 1000.0);
+    let edge = |ms| screen_edge(ms, first_ms, scale);
     let last_ms = first_ms + seconds * 1000.0;
     canvas.save();
     canvas.clip_rect(
@@ -114,17 +120,12 @@ pub(super) fn draw_performer_detail(
         .range((first_ms - performer::DETAIL_TILE_MS).max(0.0) as u32..=last_ms as u32)
     {
         if let Some(image) = &tile.image {
-            let x = ((f64::from(start_ms) - first_ms) / (seconds * 1000.0) * f64::from(SCREEN_W))
-                as f32;
+            let x = edge(f64::from(start_ms));
+            let width = edge(f64::from(start_ms) + performer::DETAIL_TILE_MS) - x;
             draw_waveform_image(
                 canvas,
                 image,
-                Rect::from_xywh(
-                    x,
-                    DETAIL_TOP + 4.0,
-                    width * performer::DETAIL_WIDTH as f32,
-                    DETAIL_HEIGHT - 8.0,
-                ),
+                Rect::from_xywh(x, DETAIL_TOP + 4.0, width, DETAIL_HEIGHT - 8.0),
             );
             continue;
         }
@@ -134,8 +135,11 @@ pub(super) fn draw_performer_detail(
             }
             let ms = f64::from(start_ms)
                 + index as f64 * performer::DETAIL_TILE_MS / performer::DETAIL_WIDTH as f64;
-            let x = ((ms - first_ms) / (seconds * 1000.0) * f64::from(SCREEN_W)) as f32;
-            if (0.0..SCREEN_W).contains(&x) {
+            // At wide zoom several columns share a pixel. Keep their
+            // fractional coverage so narrow peaks remain visible.
+            let x = (ms * scale - (first_ms * scale).round()) as f32;
+            let width = (performer::DETAIL_TILE_MS * scale / performer::DETAIL_WIDTH as f64) as f32;
+            if width > 0.0 && x < SCREEN_W && x + width > 0.0 {
                 let h = f32::from(column.height) / 72.0 * (DETAIL_HEIGHT - 8.0);
                 let color = performer_color(palette, column.color, accent);
                 fill_waveform(canvas, x, DETAIL_CENTER - h / 2.0, width, h, color);
@@ -145,13 +149,8 @@ pub(super) fn draw_performer_detail(
     canvas.restore();
 }
 
-pub(super) fn draw_detail(canvas: &Canvas, d: &DeckUpdate, seconds: f64) {
+pub(super) fn draw_detail(canvas: &Canvas, d: &DeckUpdate, seconds: f64, elapsed: f64) {
     const RATE: f64 = 315.0;
-    let elapsed = d
-        .position
-        .zip(d.duration)
-        .map(|(p, len)| p * len)
-        .unwrap_or(0.0);
     let center = if elapsed.is_finite() {
         (elapsed.max(0.0) * RATE).min(u32::MAX as f64)
     } else {
@@ -162,15 +161,29 @@ pub(super) fn draw_detail(canvas: &Canvas, d: &DeckUpdate, seconds: f64) {
     if !start.is_finite() || start + span >= u32::MAX as f64 {
         return;
     }
-    // Anchor each envelope bar to track sample coordinates so the waveform does
-    // not shift by fractional pixels as the 12 second viewport scrolls.
+    // Keep bar widths fixed, then move the entire envelope by the remaining
+    // fraction of a pixel. Add coverage on a transparent layer so adjoining
+    // antialiased edges sum to full brightness instead of leaving dark gaps.
+    let scale = f64::from(SCREEN_W) / span;
+    // One-pixel horizontal filter. Increase the side weights with travel
+    // per frame, keeping the peak centered and the paused view sharp.
+    let travel = d.velocity.unwrap_or(0.0).abs() * RATE * scale / 60.0;
+    let side = (travel * 46.0).round().min(46.0) as u8;
+    let scroll = start * scale;
+    let shift = (scroll.round() - scroll) as f32;
+    canvas.save_layer_alpha_f(
+        Rect::from_xywh(0.0, DETAIL_TOP, SCREEN_W, DETAIL_HEIGHT),
+        1.0,
+    );
     let bin_size = (span / f64::from(SCREEN_W)).ceil().max(1.0) as u64;
     let mut offset = if start <= 0.0 {
         0
     } else {
         (start as u64 / bin_size) * bin_size
     };
-    let end = (start + span).ceil() as u64;
+    // Include neighboring bars whose filtered edges reach the viewport.
+    offset = offset.saturating_sub(2 * bin_size);
+    let end = (start + span).ceil() as u64 + 2 * bin_size;
     while offset < end {
         let mut rgb = [0u64; 3];
         let mut peak = 0u8;
@@ -195,14 +208,26 @@ pub(super) fn draw_detail(canvas: &Canvas, d: &DeckUpdate, seconds: f64) {
                 (rgb[2] / count) as u8,
             );
             let h = (f32::from(peak) / 255.0 * (DETAIL_HEIGHT - 8.0)).max(1.0);
-            let x = (offset as f64 - start) as f32 / span as f32 * SCREEN_W;
-            let width = bin_size as f32 / span as f32 * SCREEN_W;
-            if x < SCREEN_W && x + width > 0.0 {
-                fill_waveform(canvas, x, DETAIL_CENTER - h / 2.0, width, h, color);
+            let x = screen_edge(offset as f64, start, scale);
+            let width = screen_edge((offset + bin_size) as f64, start, scale) - x;
+            let x = x + shift;
+            if x < SCREEN_W + 1.0 && x + width > -1.0 {
+                let mut paint = waveform_paint(color);
+                paint.set_blend_mode(encdr_skia::BlendMode::Plus);
+                let y = DETAIL_CENTER - h / 2.0;
+                if side > 0 {
+                    paint.set_alpha(side);
+                    for dx in [-1.0, 1.0] {
+                        canvas.draw_rect(Rect::from_xywh(x + dx, y, width, h), &paint);
+                    }
+                    paint.set_alpha(255 - 2 * side);
+                }
+                canvas.draw_rect(Rect::from_xywh(x, y, width, h), &paint);
             }
         }
         offset += bin_size;
     }
+    canvas.restore();
     let Some(rate) = d.sample_rate.filter(|r| *r > 0.0) else {
         return;
     };
@@ -235,12 +260,83 @@ pub(super) fn draw_detail(canvas: &Canvas, d: &DeckUpdate, seconds: f64) {
         if (0.0..=SCREEN_W).contains(&x) {
             let bar = beat.rem_euclid(4) == 0;
             let mut p = paint(if bar {
-                Color::from_rgb(255, 224, 77)
+                Color::from_argb(184, 255, 224, 77)
             } else {
-                Color::from_argb(110, 69, 255, 255)
+                Color::from_argb(72, 69, 255, 255)
             });
-            p.set_stroke_width(if bar { 1.5 } else { 0.75 });
+            p.set_stroke_width(if bar { 1.8 } else { 1.1 });
             canvas.draw_line((x, DETAIL_TOP + 1.0), (x, DETAIL_BOTTOM - 1.0), &p);
         }
+    }
+}
+
+#[test]
+fn scrolling_preserves_waveform_widths_at_every_zoom() {
+    for seconds in DETAIL_WINDOWS {
+        for rate in [60.0_f64, 315.0] {
+            let scale = f64::from(SCREEN_W) / (seconds * rate);
+            let step = (1.0 / scale).ceil();
+            for i in 0..480 {
+                let pos = i as f64 * step;
+                let width = |origin| {
+                    screen_edge(pos + step, origin, scale) - screen_edge(pos, origin, scale)
+                };
+                assert!(width(0.0) >= 1.0);
+                for origin in [-0.51, 0.49, 1.25, 123.75] {
+                    assert_eq!(width(origin), width(0.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_scroll_keeps_flat_waveform_bright() {
+    let mut surface = SkiaGpuContext::cpu().create_surface(480, 272).unwrap();
+    let mut deck = DeckUpdate::default();
+    deck.duration = Some(12.0);
+    deck.velocity = Some(1.0);
+    deck.waveform_chunks
+        .insert(0, Arc::new([180, 180, 180, 255].repeat(3780)));
+    let info = encdr_skia::ImageInfo::new(
+        (480, 1),
+        encdr_skia::ColorType::RGBA8888,
+        encdr_skia::AlphaType::Unpremul,
+        None,
+    );
+    for phase in [0.0, 0.25, 0.5, 0.75] {
+        let elapsed = 6.0 + phase / 40.0;
+        surface.canvas().clear(Color::BLACK);
+        draw_detail(surface.canvas(), &deck, 12.0, elapsed);
+        let mut row = [0; 1920];
+        assert!(surface.read_pixels(&info, &mut row, 1920, (0, DETAIL_CENTER as i32)));
+        for pixel in row.chunks_exact(4).skip(2).take(476) {
+            assert!(pixel[0].abs_diff(180) <= 2, "{phase} {pixel:?}");
+        }
+    }
+}
+
+#[test]
+fn moving_peak_spreads_evenly_and_pause_restores_sharpness() {
+    let mut surface = SkiaGpuContext::cpu().create_surface(480, 272).unwrap();
+    let mut deck = DeckUpdate::default();
+    deck.waveform_chunks
+        .insert(800, Arc::new([200, 200, 200, 255].repeat(8)));
+    let info = encdr_skia::ImageInfo::new(
+        (3, 1),
+        encdr_skia::ColorType::RGBA8888,
+        encdr_skia::AlphaType::Unpremul,
+        None,
+    );
+    for speed in [1.0, -1.0, 0.0] {
+        deck.velocity = Some(speed);
+        surface.canvas().clear(Color::BLACK);
+        draw_detail(surface.canvas(), &deck, 12.0, 6.0);
+        let mut row = [0; 12];
+        assert!(surface.read_pixels(&info, &mut row, 12, (101, DETAIL_CENTER as i32)));
+        assert_eq!(row[0], row[8]);
+        assert_eq!(row[0] > 0, speed != 0.0);
+        assert!(row[4] > row[0]);
+        assert!((2 * i32::from(row[0]) + i32::from(row[4]) - 200).abs() <= 2);
     }
 }

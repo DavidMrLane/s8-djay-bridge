@@ -57,6 +57,9 @@ pub struct ScreenState {
     pub loop_overlays: [bool; 2],
     pub deck_adjustment: [Option<DeckAdjustment>; 2],
     detail_zoom: [usize; 2],
+    pub frame_marker: Option<u16>,
+    pub marker_side: Option<usize>,
+    pub detail_positions: [Option<f64>; 4],
     pub decks: [DeckUpdate; 4],
     telemetry_covers: [Option<Image>; 4],
     pub deck_covers: [Option<Image>; 4],
@@ -120,6 +123,9 @@ impl Default for ScreenState {
             opening_playlist: false,
             entered_folder_side: None,
             library_settle_until: None,
+            frame_marker: None,
+            marker_side: None,
+            detail_positions: [None; 4],
             track_comments: TrackComments::default(),
         }
     }
@@ -652,6 +658,7 @@ impl ScreenState {
                         &self.performer_decks[index],
                         self.performer_palette.as_deref(),
                         DETAIL_WINDOWS[self.detail_zoom[i]],
+                        self.detail_positions[index],
                         comment,
                     );
                     if let Some(mode) = self.deck_adjustment[i] {
@@ -686,6 +693,22 @@ impl ScreenState {
                             deck.loop_label.as_deref().filter(|label| !label.is_empty())
                     {
                         draw_value_overlay(canvas, label, None);
+                    }
+                }
+                if let Some(id) = self.frame_marker
+                    && self.marker_side.is_none_or(|side| side == i)
+                {
+                    // Matching IDs let a high-speed camera reveal skipped or split frames.
+                    for y in [0.0, SCREEN_H - 42.0] {
+                        fill(canvas, 0.0, y, 90.0, 42.0, Color::BLACK);
+                        text(
+                            canvas,
+                            &format!("{id:03}"),
+                            5.0,
+                            y + 34.0,
+                            36.0,
+                            Color::WHITE,
+                        );
                     }
                 }
                 canvas.restore();
