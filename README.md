@@ -39,6 +39,14 @@ Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and En
 cargo run --release --bin s8-djay-bridge
 ```
 
+### Waveform display and timing
+
+The bridge targets 60 frames per second by default. It smooths moving waveform peaks and keeps paused peaks sharp. Display smoothing leaves transport and cue positions unchanged.
+
+For a 30 FPS comparison with controller input still running at 60 Hz, run `S8_DISPLAY_HZ=30 cargo run --release --locked --bin s8-djay-bridge`. The display target accepts 26–31 or 52–62 Hz. Other values fall back to 60.
+
+On the S8, set `S8_FPS=1` to print submission rates and timing gaps every three seconds. These counters measure bridge activity, not the LCD refresh rate. For slow-motion video checks, set `S8_FRAME_MARKER=left`, `right` or `1` (both). Markers change queue behaviour and can increase USB traffic. Omit these variables for normal use.
+
 ### Optional S8 controller test
 
 To reproduce the controller test, build the debug binary with
