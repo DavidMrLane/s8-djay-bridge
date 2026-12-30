@@ -35,9 +35,33 @@ const DETAIL_TOP: f32 = SCREEN_H / 2.0;
 const DETAIL_BOTTOM: f32 = SCREEN_H;
 const DETAIL_HEIGHT: f32 = DETAIL_BOTTOM - DETAIL_TOP;
 const DETAIL_CENTER: f32 = (DETAIL_TOP + DETAIL_BOTTOM) / 2.0;
-/// Playhead position across the detail waveform (0.5 = centre). 0.3 = 20% left of centre.
-const PLAYHEAD_FRACTION: f64 = 0.3;
-const PLAYHEAD_X: f32 = SCREEN_W * PLAYHEAD_FRACTION as f32;
+/// How both screens draw the waveforms. A screen button switches between the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaveformStyle {
+    /// Centred playhead and djay's own colours on every overview.
+    #[default]
+    Original,
+    /// Playhead left of centre, cue names, dimmed played part, blinking last 30 seconds and
+    /// whole-track overviews on decks C/D.
+    Alternate,
+}
+
+impl WaveformStyle {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Original => Self::Alternate,
+            Self::Alternate => Self::Original,
+        }
+    }
+
+    /// Playhead position across the detail waveform (0.5 = centre).
+    fn playhead_fraction(self) -> f64 {
+        match self {
+            Self::Original => 0.5,
+            Self::Alternate => 0.3,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DeckAdjustment {
@@ -70,6 +94,10 @@ pub struct ScreenState {
     pub loop_overlays: [bool; 2],
     pub deck_adjustment: [Option<DeckAdjustment>; 2],
     detail_zoom: [usize; 2],
+    pub waveform_style: WaveformStyle,
+    pub frame_marker: Option<u16>,
+    pub marker_side: Option<usize>,
+    pub detail_positions: [Option<f64>; 4],
     pub decks: [DeckUpdate; 4],
     telemetry_covers: [Option<Image>; 4],
     pub deck_covers: [Option<Image>; 4],
@@ -133,6 +161,7 @@ impl Default for ScreenState {
             loop_overlays: [false; 2],
             deck_adjustment: [None; 2],
             detail_zoom: [2; 2],
+            waveform_style: WaveformStyle::default(),
             decks: std::array::from_fn(|_| DeckUpdate::default()),
             telemetry_covers: Default::default(),
             deck_covers: std::array::from_fn(|_| None),
@@ -157,6 +186,9 @@ impl Default for ScreenState {
             library_settle_until: None,
             library_wait_started: None,
             library_wait_nudged_at: None,
+            frame_marker: None,
+            marker_side: None,
+            detail_positions: [None; 4],
             track_comments: TrackComments::default(),
             looper_screens: [None; 2],
             looper_volumes: [None; 8],
@@ -767,6 +799,8 @@ impl ScreenState {
                     &self.performer_decks[index],
                     self.performer_palette.as_deref(),
                     DETAIL_WINDOWS[self.detail_zoom[i]],
+                    self.waveform_style,
+                    self.detail_positions[index],
                     comment,
                     self.performer_grids[index]
                         .as_ref()
@@ -810,6 +844,22 @@ impl ScreenState {
                         .or_else(|| performer_loop_label(&self.performer_decks[index]))
                         .unwrap_or_else(|| "Loop —".into());
                     draw_value_overlay(canvas, &label, None);
+                }
+            }
+            if let Some(id) = self.frame_marker
+                && self.marker_side.is_none_or(|side| side == i)
+            {
+                // Matching IDs let a high-speed camera reveal skipped or split frames.
+                for y in [0.0, SCREEN_H - 42.0] {
+                    fill(canvas, 0.0, y, 90.0, 42.0, Color::BLACK);
+                    text(
+                        canvas,
+                        &format!("{id:03}"),
+                        5.0,
+                        y + 34.0,
+                        36.0,
+                        Color::WHITE,
+                    );
                 }
             }
             canvas.restore();

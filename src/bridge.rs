@@ -245,6 +245,34 @@ pub(crate) fn run() -> Result<()> {
         looper: LooperState::default(),
         decks_cd: DecksCdState::default(),
     };
+    bridge.ui.waveform_style = crate::settings::load_waveform_style();
+    let mut clocks = [ScrollClock::default(); 4];
+    let mut deadline = Instant::now();
+    let rate = std::env::var("S8_DISPLAY_HZ")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|hz| (26.0..=31.0).contains(hz) || (52.0..=62.0).contains(hz))
+        .unwrap_or(60.0);
+    // Half-rate tests run two control ticks per display frame.
+    let stride = if rate < 40.0 { 2 } else { 1 };
+    let period = Duration::from_secs_f64(1.0 / (rate * f64::from(stride)));
+    let mut phase = 0;
+    let marker = std::env::var("S8_FRAME_MARKER").ok();
+    bridge.ui.marker_side = match marker.as_deref() {
+        Some("left") => Some(0),
+        Some("right") => Some(1),
+        _ => None,
+    };
+    bridge.ui.frame_marker = marker.map(|_| 0);
+    if rate != 60.0 || bridge.ui.frame_marker.is_some() {
+        eprintln!(
+            "Display target {rate} fps, marker {}",
+            bridge.ui.frame_marker.is_some()
+        );
+    }
+    let mut stats = (std::env::var_os("S8_FPS").is_some()
+        && matches!(views, skia_screen::ControllerScreens::Dual(_)))
+    .then(FrameStats::new);
     loop {
         let tick_started = std::time::Instant::now();
         bridge.deleted_hot_cues = [0_u8; 4];
@@ -262,8 +290,42 @@ pub(crate) fn run() -> Result<()> {
         bridge.process_feedback(&state_rx, has_control);
         bridge.tick_browser();
         bridge.refresh_leds(side_control, has_control);
-        bridge.draw(&mut views, tick_started)?;
-        thread::sleep(Duration::from_micros(16_667).saturating_sub(tick_started.elapsed()));
+        // Space positions by presentation slots, independent of input processing
+        // and scheduler jitter. Re-anchor after a missed slot, without catch-up.
+        if tick_started.duration_since(deadline) >= period {
+            deadline = tick_started;
+        }
+        for (i, clock) in clocks.iter_mut().enumerate() {
+            let deck = &bridge.ui.decks[i];
+            bridge.ui.detail_positions[i] = match (deck.position, deck.duration, deck.velocity) {
+                (Some(p), Some(len), Some(v)) if !deck.waveform_chunks.is_empty() && len > 0.0 => {
+                    Some(clock.step(deadline, p * len, v).min(len))
+                }
+                _ => {
+                    *clock = ScrollClock::default();
+                    None
+                }
+            };
+        }
+        let submitted = phase == 0 && bridge.draw(&mut views, tick_started)?;
+        phase = (phase + 1) % stride;
+        if submitted
+            && side_control[0]
+            && let Some(id) = &mut bridge.ui.frame_marker
+        {
+            *id = (*id + 1) % 1000;
+        }
+        if let Some(stats) = &mut stats {
+            stats.record(submitted && side_control[0], &bridge.ui);
+        }
+        // Keep a fixed cadence so macOS sleep overshoot does not accumulate.
+        deadline += period;
+        let now = Instant::now();
+        if now >= deadline {
+            deadline = now;
+        } else {
+            thread::sleep(deadline - now);
+        }
     }
 }
 impl Bridge {
@@ -482,11 +544,14 @@ impl Bridge {
         &mut self,
         views: &mut skia_screen::ControllerScreens,
         tick_started: Instant,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let screen_count = self.controller.screen_count();
 
         // Avoid queuing stale selection highlights behind the frame being sent.
-        let backlog_limit = usize::from(!self.ui.browser_screens.contains(&true));
+        // Encdr coalesces pending dual frames. During measurement allow only
+        // one queued marker so a newer ID cannot overwrite a pending ID.
+        let backlog_limit =
+            usize::from(self.ui.frame_marker.is_none() && !self.ui.browser_screens.contains(&true));
         if self.devices[..screen_count]
             .iter()
             .any(|&id| self.encdr.screen_backlog(id) <= backlog_limit)
@@ -518,7 +583,166 @@ impl Bridge {
             } else {
                 self.last_browse_frame = None;
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+}
+
+// Dual-screen submission is asynchronous. These counters stop at the USB queue.
+struct FrameStats {
+    start: Instant,
+    ticks: usize,
+    submitted: usize,
+    previous: [Option<f64>; 2],
+    changes: [usize; 2],
+    shown: [Option<f64>; 2],
+    motion: [usize; 2],
+    last_frame: Option<Instant>,
+    max_gap: Duration,
+}
+
+impl FrameStats {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            ticks: 0,
+            submitted: 0,
+            previous: [None; 2],
+            changes: [0; 2],
+            shown: [None; 2],
+            motion: [0; 2],
+            last_frame: None,
+            max_gap: Duration::ZERO,
+        }
+    }
+
+    fn record(&mut self, submitted: bool, ui: &skia_screen::ScreenState) {
+        self.ticks += 1;
+        let now = Instant::now();
+        if submitted {
+            self.submitted += 1;
+            if let Some(last) = self.last_frame.replace(now) {
+                self.max_gap = self.max_gap.max(now.duration_since(last));
+            }
+            for (side, index) in ui.active_decks.into_iter().enumerate() {
+                let deck = &ui.decks[index];
+                let position = if ui.browser_screens[side] {
+                    None
+                } else if deck.waveform_chunks.is_empty() && deck.title.is_some() {
+                    ui.performer_decks[index]
+                        .playhead_ms
+                        .map(|ms| f64::from(ms) / 1000.0)
+                        .or_else(|| deck.position.zip(deck.duration).map(|(p, d)| p * d))
+                } else {
+                    deck.position.zip(deck.duration).map(|(p, d)| p * d)
+                };
+                if position.is_some()
+                    && self.previous[side].is_some()
+                    && position != self.previous[side]
+                {
+                    self.changes[side] += 1;
+                }
+                let shown = position.map(|p| ui.detail_positions[index].unwrap_or(p));
+                if shown.is_some() && self.shown[side].is_some() && shown != self.shown[side] {
+                    self.motion[side] += 1;
+                }
+                self.shown[side] = shown;
+                self.previous[side] = position;
+            }
+        }
+        let seconds = now.duration_since(self.start).as_secs_f64();
+        if seconds >= 3.0 {
+            let rate = |n: usize| n as f64 / seconds;
+            eprintln!(
+                "S8 loop {:.1} Hz | submitted {:.1} fps | position changes/s L {:.1} R {:.1} | scroll changes/s L {:.1} R {:.1} | longest submission gap {:.1} ms",
+                rate(self.ticks),
+                rate(self.submitted),
+                rate(self.changes[0]),
+                rate(self.changes[1]),
+                rate(self.motion[0]),
+                rate(self.motion[1]),
+                self.max_gap.as_secs_f64() * 1000.0
+            );
+            *self = Self {
+                previous: self.previous,
+                shown: self.shown,
+                last_frame: self.last_frame,
+                ..Self::new()
+            };
+        }
+    }
+}
+
+// Display only. Never feed predicted positions back into transport or cue logic.
+#[derive(Default, Clone, Copy)]
+struct ScrollClock {
+    last: Option<Instant>,
+    reported: f64,
+    shown: f64,
+    stale: f64,
+    speed: f64,
+}
+
+impl ScrollClock {
+    fn step(&mut self, now: Instant, pos: f64, speed: f64) -> f64 {
+        let dt = self
+            .last
+            .replace(now)
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        let delta = pos - self.reported;
+        self.stale = if delta == 0.0 { self.stale + dt } else { 0.0 };
+        let predicted = self.shown + dt * speed;
+        self.shown = if (0.5..=1.5).contains(&speed)
+            && (0.5..=1.5).contains(&self.speed)
+            && dt <= 0.05
+            && self.stale <= 0.05
+            && delta >= 0.0
+            && (predicted - pos).abs() <= 0.05
+        {
+            if delta == 0.0 {
+                predicted
+            } else {
+                // Correct small timing errors gradually, limiting the change
+                // in travel per frame to 4% during steady playback.
+                let limit = dt * speed * 0.04;
+                predicted + (0.08 * (pos - predicted)).clamp(-limit, limit)
+            }
+        } else {
+            pos
+        };
+        self.reported = pos;
+        self.speed = speed;
+        self.shown
+    }
+}
+
+#[test]
+fn scroll_clock_fills_short_gaps_and_respects_transport() {
+    let mut clock = ScrollClock::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    assert_eq!(clock.step(start, 10.0, 1.0), 10.0);
+    assert!((clock.step(at(16), 10.0, 1.0) - 10.016).abs() < 1e-6);
+    assert_eq!(clock.step(at(32), 10.02, 0.0), 10.02);
+    assert_eq!(clock.step(at(48), 10.02, 1.0), 10.02);
+    assert_eq!(clock.step(at(64), 20.0, 1.0), 20.0);
+    assert_eq!(clock.step(at(80), 3.0, 1.0), 3.0);
+    assert_eq!(clock.step(at(96), 2.98, -1.0), 2.98);
+    assert_eq!(clock.step(at(200), 2.98, 1.0), 2.98);
+}
+
+#[test]
+fn steady_scroll_with_42_hz_reports_at_60_fps() {
+    let mut clock = ScrollClock::default();
+    let start = Instant::now();
+    let mut previous = clock.step(start, 0.0, 1.0);
+    for frame in 1..=600 {
+        let t = frame as f64 / 60.0;
+        let reported = (frame * 42 / 60) as f64 / 42.0;
+        let shown = clock.step(start + Duration::from_secs_f64(t), reported, 1.0);
+        assert!(((shown - previous) * 60.0 - 1.0).abs() < 0.041);
+        assert!((shown - t).abs() < 0.017);
+        previous = shown;
     }
 }

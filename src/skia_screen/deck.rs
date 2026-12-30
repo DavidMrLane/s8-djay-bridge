@@ -35,10 +35,15 @@ pub(super) fn draw_deck(
     performer: &performer::DeckDisplay,
     performer_palette: Option<&[[u8; 3]; 256]>,
     detail_seconds: f64,
+    style: WaveformStyle,
+    detail_position: Option<f64>,
     comment: Option<&str>,
     grid: Option<&Grid>,
     file_overview: Option<&[(u8, u8)]>,
 ) {
+    let alternate = style == WaveformStyle::Alternate;
+    let playhead_fraction = style.playhead_fraction();
+    let playhead_x = SCREEN_W * playhead_fraction as f32;
     let accent = if index % 2 == 0 {
         Color::from_rgb(255, 157, 46)
     } else {
@@ -202,12 +207,18 @@ pub(super) fn draw_deck(
             .map(|grid| grid.overview.as_slice())
             .filter(|columns| !columns.is_empty())
             .or(file_overview.filter(|columns| !columns.is_empty()));
+        // The original style keeps djay's section colours whenever djay sent any.
+        let whole = whole.filter(|_| {
+            alternate
+                || (performer.overview_image.is_none()
+                    && performer.overview.iter().all(|column| column.height == 0))
+        });
         match whole {
             Some(columns) => draw_analysis_overview(canvas, columns, accent),
             None => draw_performer_overview(canvas, performer, performer_palette, d.duration, accent),
         }
     }
-    if ending && !blink_on {
+    if alternate && ending && !blink_on {
         // Last 30 seconds: the whole overview blinks.
         fill(
             canvas,
@@ -224,15 +235,17 @@ pub(super) fn draw_deck(
         .or(d.position)
     {
         let px = position.clamp(0.0, 1.0) as f32 * SCREEN_W;
-        // The part already played is darker, like djay.
-        fill(
-            canvas,
-            0.0,
-            OVERVIEW_TOP,
-            px,
-            OVERVIEW_HEIGHT,
-            Color::from_argb(150, 0, 0, 0),
-        );
+        if alternate {
+            // The part already played is darker, like djay.
+            fill(
+                canvas,
+                0.0,
+                OVERVIEW_TOP,
+                px,
+                OVERVIEW_HEIGHT,
+                Color::from_argb(150, 0, 0, 0),
+            );
+        }
         let mut p = paint(Color::from_rgb(255, 69, 69));
         p.set_stroke_width(2.0);
         canvas.draw_line((px, OVERVIEW_TOP), (px, OVERVIEW_TOP + OVERVIEW_HEIGHT), &p);
@@ -293,16 +306,18 @@ pub(super) fn draw_deck(
             performer_palette,
             elapsed,
             detail_seconds,
+            playhead_fraction,
             track_duration,
             accent,
         );
         elapsed
     } else {
-        draw_detail(canvas, d, detail_seconds);
-        elapsed_seconds.unwrap_or(0.0)
+        let elapsed = detail_position.or(elapsed_seconds).unwrap_or(0.0);
+        draw_detail(canvas, d, detail_seconds, elapsed, playhead_fraction);
+        elapsed
     };
     let detail_x =
-        |seconds: f64| PLAYHEAD_X + ((seconds - elapsed) / detail_seconds) as f32 * SCREEN_W;
+        |seconds: f64| playhead_x + ((seconds - elapsed) / detail_seconds) as f32 * SCREEN_W;
     if d.duration.is_some() {
         let has_engaged_region = d.loop_regions.values().any(|&(_, _, status)| status == 2);
         for &(start, end, status) in d.loop_regions.values() {
@@ -350,8 +365,8 @@ pub(super) fn draw_deck(
     // Prefer the grid djay sends live for the loaded track; fall back to its analysis file.
     let grid = performer.grid.as_deref().or(grid);
     if performer_detail && let Some(grid) = grid {
-        let from = (elapsed - detail_seconds * PLAYHEAD_FRACTION) as f32;
-        let to = (elapsed + detail_seconds * (1.0 - PLAYHEAD_FRACTION)) as f32;
+        let from = (elapsed - detail_seconds * playhead_fraction) as f32;
+        let to = (elapsed + detail_seconds * (1.0 - playhead_fraction)) as f32;
         let first = grid.beats.partition_point(|&time| time < from);
         for (index, &time) in grid.beats.iter().enumerate().skip(first) {
             if time > to {
@@ -371,8 +386,8 @@ pub(super) fn draw_deck(
     let mut playhead = paint(Color::from_rgb(255, 69, 69));
     playhead.set_stroke_width(2.0);
     canvas.draw_line(
-        (PLAYHEAD_X, DETAIL_TOP),
-        (PLAYHEAD_X, DETAIL_BOTTOM),
+        (playhead_x, DETAIL_TOP),
+        (playhead_x, DETAIL_BOTTOM),
         &playhead,
     );
     // Decks C/D: hot cues from the PERFORMER feed, drawn like the A/B cue markers.
@@ -394,7 +409,7 @@ pub(super) fn draw_deck(
                 triangle(canvas, cx, DETAIL_TOP + 7.0, cue_color(d, id), true);
                 triangle(canvas, cx, DETAIL_BOTTOM - 7.0, cue_color(d, id), false);
             }
-            if let Some(name) = d.cue_names.get(&id) {
+            if alternate && let Some(name) = d.cue_names.get(&id) {
                 draw_cue_name(canvas, cx, name, cue_color(d, id));
             }
         }
@@ -419,5 +434,33 @@ pub(super) fn cue_seconds(deck: &DeckUpdate, position: f64) -> Option<f64> {
         Some(position / length as f64 * duration)
     } else {
         None
+    }
+}
+
+#[test]
+fn waveform_styles_move_the_playhead_and_toggle_back() {
+    let mut surface = SkiaGpuContext::cpu().create_surface(480, 272).unwrap();
+    let info = encdr_skia::ImageInfo::new(
+        (480, 1),
+        encdr_skia::ColorType::RGBA8888,
+        encdr_skia::AlphaType::Unpremul,
+        None,
+    );
+    let mut state = ScreenState::default();
+    state.decks[0].title = Some("Track".into());
+    state.decks[0].duration = Some(200.0);
+    state.decks[0].position = Some(0.5);
+    for (style, playhead) in [
+        (WaveformStyle::Original, 240),
+        (WaveformStyle::Alternate, 144),
+        (WaveformStyle::Alternate.toggled(), 240),
+    ] {
+        state.waveform_style = style;
+        state.render(surface.canvas(), 0, 1);
+        let mut row = [0; 1920];
+        assert!(surface.read_pixels(&info, &mut row, 1920, (0, DETAIL_CENTER as i32)));
+        for x in [144, 240] {
+            assert_eq!(row[x * 4] > 200, x == playhead, "{style:?} {x}");
+        }
     }
 }

@@ -39,6 +39,14 @@ Requires Rust and a macOS installation with CoreMIDI. Cargo fetches Encdr and En
 cargo run --release --bin s8-djay-bridge
 ```
 
+### Waveform display and timing
+
+The bridge targets 60 frames per second by default. It smooths moving waveform peaks and keeps paused peaks sharp. Display smoothing leaves transport and cue positions unchanged.
+
+For a 30 FPS comparison with controller input still running at 60 Hz, run `S8_DISPLAY_HZ=30 cargo run --release --locked --bin s8-djay-bridge`. The display target accepts 26–31 or 52–62 Hz. Other values fall back to 60.
+
+On the S8, set `S8_FPS=1` to print submission rates and timing gaps every three seconds. These counters measure bridge activity, not the LCD refresh rate. For slow-motion video checks, set `S8_FRAME_MARKER=left`, `right` or `1` (both). Markers change queue behaviour and can increase USB traffic. Omit these variables for normal use.
+
 ### Optional S8 controller test
 
 To reproduce the controller test, build the debug binary with
@@ -166,10 +174,10 @@ the S8 waits for djay to send their contents.
 ### Deck screens and library
 
 - **Deck information.** Both 480 × 272 screens show artwork, title, artist, elapsed time and duration, musical key, BPM, tempo percentage, and track comments when available from the local djay library.
-- **Waveforms.** Each deck view has a whole-track overview and a scrolling colour detail view with playhead, beat grid, hotcues, temporary cue, and active-loop shading as telemetry supplies them. Use the screen-side zoom buttons to choose a detail window of 3, 6, 12, 24, or 48 seconds. The default is 12 seconds.
+- **Waveforms.** Each deck view has a whole-track overview and a scrolling colour detail view with playhead, beat grid, hotcues, temporary cue, and active-loop shading as telemetry supplies them. Use the screen-side zoom buttons to choose a detail window of 3, 6, 12, 24, or 48 seconds. The default is 12 seconds. The button below them (bottom right of either screen) switches both screens between the original waveform and the alternate one. The bridge remembers the last choice.
 - **Independent Browse views.** Touch, turn or press Browse to open the library on that side (a view opened by touch closes 3 seconds after release), or toggle it with the top-right screen button. Both sides can show the library at once. Scroll through folders and playlists, press Back to go up a level, and press Browse on a track to load it onto that side's selected deck. A successful load returns that screen to its deck view.
 - **Library details, sorting, and preview.** See the current folder or playlist, highlighted row, artwork when available, track counts, and title, artist, BPM, and key. Sort ascending or descending by title, BPM, artist, key, rating, length, year, date added, genre, comment, or track number. Use the fourth screen encoder to scrub the preview.
-- **Deck screen details.** Key and BPM tags (key coloured by the Camelot wheel), a blinking red countdown in the last 30 seconds, the played part of the overview dimmed, the playhead 20 % left of centre, and djay's cue names on the detail waveform. With the four-deck feed, decks C/D also show their loop, hot cues, beat grid, and track title. See [docs/CHANGES.md](docs/CHANGES.md) for before/after screens.
+- **Deck screen details.** Key and BPM tags (key coloured by the Camelot wheel), a blinking red countdown in the last 30 seconds, and the alternate waveform: the played part of the overview dimmed, the playhead 20 % left of centre, and djay's cue names on the detail waveform. With the four-deck feed, decks C/D also show their loop, hot cues, beat grid, and track title. See [docs/CHANGES.md](docs/CHANGES.md) for before/after screens.
 - **Load protection.** The S8 warns before loading onto a playing deck. Pause the deck and retry to load the selected track.
 
 ### Bridge and display telemetry

@@ -7,6 +7,7 @@ mod looper_pack;
 mod mapping;
 mod midi;
 mod performer;
+mod settings;
 mod skia_screen;
 mod telemetry;
 mod track_comments;

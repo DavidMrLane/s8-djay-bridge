@@ -24,9 +24,11 @@ The screen images are **not mock-ups**. They come from the bridge's own drawing 
 
 ![Deck screens: before and after](img/deck_screens.png)
 
+The bottom-right button of either screen switches both screens between the original v0.3.0 waveform (centred playhead, djay's section colours) and the alternate one. The original is the default and the last choice is remembered. Points 3 to 5 and the blinking overview belong to the alternate waveform.
+
 1. **Key and BPM tags.** The key tag takes its colour from the Camelot wheel and the BPM sits on a grey tag. The stats are pulled away from the right edge.
 2. **Last 30 seconds.** The time turns into a blinking red countdown, like djay. The overview waveform blinks red too.
-3. **Playhead 20 % left of centre** (`PLAYHEAD_FRACTION = 0.3`), so more of what is coming is visible. The waveform, grid, loops and cues all follow it.
+3. **Playhead 20 % left of centre** (`WaveformStyle::playhead_fraction`), so more of what is coming is visible. The waveform, grid, loops and cues all follow it.
 4. **Cue names** (Intro, Build, Drop…) on the detail waveform.
 5. **The played part of the overview is dimmed.**
 

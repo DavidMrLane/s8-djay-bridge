@@ -24,6 +24,8 @@ Las capturas de las pantallas **no son montajes**. Salen del mismo código de di
 
 ![Pantallas de los decks: antes y después](img/pantalla_decks.png)
 
+El botón de abajo a la derecha de cualquiera de las dos pantallas cambia ambas entre el waveform original de v0.3.0 (cursor al centro, colores de las secciones de djay) y el alternativo. Arranca con el original y recuerda el último que usaste. Los puntos 3 a 5 y el parpadeo de la waveform completa son del alternativo.
+
 1. **Tono y BPM en etiquetas.** El tono toma el color de la rueda Camelot y el BPM va en una etiqueta gris. Los datos se separaron del borde derecho.
 2. **Últimos 30 segundos.** El tiempo pasa a cuenta regresiva en rojo y parpadea, como en djay. La waveform completa de arriba también parpadea en rojo.
 3. **Cursor de reproducción 20 % a la izquierda.** Así se ve más de lo que viene que de lo que ya pasó. La waveform, el grid, los loops y los cues siguen la misma posición.

@@ -382,10 +382,19 @@ impl Bridge {
                 "right_screen_right_3" if !self.ui.browser_screens[1] => {
                     self.ui.adjust_detail_zoom(1, 1)
                 }
+                "left_screen_right_4" if self.showing_deck(0) => self.switch_waveform_style(),
+                "right_screen_right_4" if self.showing_deck(1) => self.switch_waveform_style(),
                 _ => {}
             }
         }
         self.mapped_button(device, has_control, name, pressed);
+    }
+    fn showing_deck(&self, side: usize) -> bool {
+        !self.ui.browser_screens[side] && self.ui.looper_screens[side].is_none()
+    }
+    fn switch_waveform_style(&mut self) {
+        self.ui.waveform_style = self.ui.waveform_style.toggled();
+        crate::settings::save_waveform_style(self.ui.waveform_style);
     }
     fn mapped_button(
         &mut self,
