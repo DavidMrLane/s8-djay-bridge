@@ -8,8 +8,21 @@ fn waveform_file() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Application Support/s8-djay-bridge/waveform-style"))
 }
 
+/// Startup option: begin with the alternate waveform, whatever was used last.
+const ALTERNATE_FLAG: &str = "--alternate-waveform";
+
 pub fn load_waveform_style() -> WaveformStyle {
-    waveform_file().map_or_else(WaveformStyle::default, |path| read(&path))
+    startup_style(
+        std::env::args_os().any(|arg| arg == ALTERNATE_FLAG),
+        waveform_file().as_deref(),
+    )
+}
+
+fn startup_style(alternate_flag: bool, remembered: Option<&Path>) -> WaveformStyle {
+    if alternate_flag {
+        return WaveformStyle::Alternate;
+    }
+    remembered.map_or_else(WaveformStyle::default, read)
 }
 
 pub fn save_waveform_style(style: WaveformStyle) {
@@ -52,5 +65,20 @@ fn waveform_style_survives_a_restart() {
     }
     std::fs::write(&path, "nonsense").unwrap();
     assert_eq!(read(&path), WaveformStyle::Original);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn startup_flag_wins_over_the_remembered_waveform() {
+    let folder = std::env::temp_dir().join(format!("s8-startup-{}", std::process::id()));
+    let path = folder.join("waveform-style");
+    assert_eq!(startup_style(false, None), WaveformStyle::Original);
+    assert_eq!(startup_style(true, None), WaveformStyle::Alternate);
+    write(&path, WaveformStyle::Original).unwrap();
+    assert_eq!(startup_style(true, Some(&path)), WaveformStyle::Alternate);
+    // The flag only applies to that run; it does not change the remembered choice.
+    assert_eq!(startup_style(false, Some(&path)), WaveformStyle::Original);
+    write(&path, WaveformStyle::Alternate).unwrap();
+    assert_eq!(startup_style(false, Some(&path)), WaveformStyle::Alternate);
     std::fs::remove_dir_all(folder).unwrap();
 }

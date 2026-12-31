@@ -24,7 +24,7 @@ Las capturas de las pantallas **no son montajes**. Salen del mismo código de di
 
 ![Pantallas de los decks: antes y después](img/pantalla_decks.png)
 
-El botón de abajo a la derecha de cualquiera de las dos pantallas cambia ambas entre el waveform original de v0.3.0 (cursor al centro, colores de las secciones de djay) y el alternativo. Arranca con el original y recuerda el último que usaste. Los puntos 3 a 5 y el parpadeo de la waveform completa son del alternativo.
+El botón de abajo a la derecha de cualquiera de las dos pantallas cambia ambas entre el waveform original de v0.3.0 (cursor al centro, colores de las secciones de djay) y el alternativo. Arranca con el original y recuerda el último que usaste. Con `--alternate-waveform` en el comando de arranque empieza con el alternativo. Los dos conservan los colores de las secciones de djay. Los puntos 3 a 5 y el parpadeo de la waveform completa son del alternativo.
 
 1. **Tono y BPM en etiquetas.** El tono toma el color de la rueda Camelot y el BPM va en una etiqueta gris. Los datos se separaron del borde derecho.
 2. **Últimos 30 segundos.** El tiempo pasa a cuenta regresiva en rojo y parpadea, como en djay. La waveform completa de arriba también parpadea en rojo.
@@ -46,6 +46,10 @@ La telemetría SYSTEM ONE de djay solo cubre los decks A y B. Para los decks C y
 - la carátula de los tracks cargados desde djay, leída de la imagen que trae el archivo de audio (ID3 de MP3/AIFF/WAV, M4A, FLAC) cuando ya se sabe el título (`cover_art.rs`).
 
 ![Deck C con la waveform completa sacada del archivo de audio](img/deck_cd_overview.png)
+
+**Colores de las secciones.** Los decks C/D toman los colores de las secciones de la waveform completa que djay manda por PERFORMER, tanto arriba como en el detalle. Si no llega, usan los colores de los hot cues, y solo después un color único del deck.
+
+**Cambia un ajuste de djay.** djay manda los colores del deck D al puerto `Rane PERFORMER LCD Right` solo si sus preferencias lo unen a su mapeo de PERFORMER LCD, y quita esa unión cuando el bridge se reconecta. Con PERFORMER activo, el bridge lo revisa cada 15 segundos y la repone con `defaults` si falta (`src/djay_lcd.rs`). Nunca reemplaza otra elección, y hace efecto la próxima vez que se abre djay.
 
 ---
 
@@ -152,7 +156,7 @@ flowchart LR
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controles y +56 salidas para el Looper de djay (canal MIDI 5); no se quitó nada |
 | `tools/looper-pack-maker/` | app nueva; `src/djaydb.rs` renombra los loops en la biblioteca de djay |
 
-Pasan las 83 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
+Pasan las 94 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
 
 ### Cómo se generaron las capturas
 

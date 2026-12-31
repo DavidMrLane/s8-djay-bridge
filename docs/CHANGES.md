@@ -24,7 +24,7 @@ The screen images are **not mock-ups**. They come from the bridge's own drawing 
 
 ![Deck screens: before and after](img/deck_screens.png)
 
-The bottom-right button of either screen switches both screens between the original v0.3.0 waveform (centred playhead, djay's section colours) and the alternate one. The original is the default and the last choice is remembered. Points 3 to 5 and the blinking overview belong to the alternate waveform.
+The bottom-right button of either screen switches both screens between the original v0.3.0 waveform (centred playhead, djay's section colours) and the alternate one. The original is the default and the last choice is remembered. `--alternate-waveform` on the startup command begins with the alternate one. Both keep djay's section colours. Points 3 to 5 and the blinking overview belong to the alternate waveform.
 
 1. **Key and BPM tags.** The key tag takes its colour from the Camelot wheel and the BPM sits on a grey tag. The stats are pulled away from the right edge.
 2. **Last 30 seconds.** The time turns into a blinking red countdown, like djay. The overview waveform blinks red too.
@@ -46,6 +46,10 @@ SYSTEM ONE telemetry only covers decks A and B. For decks C and D, the bridge no
 - cover art for tracks loaded in djay itself, read from the picture embedded in the audio file (MP3/AIFF/WAV ID3, M4A, FLAC) once the title is known (`cover_art.rs`).
 
 ![Deck C with the whole-track overview from the audio file](img/deck_cd_overview.png)
+
+**Section colours.** Decks C/D take djay's section colours from the overview it sends on the PERFORMER feed, for the whole overview and for the detail. Without it they use the hot cue colours, and only then a single deck colour.
+
+**This changes a djay setting.** djay sends deck D's colours to the `Rane PERFORMER LCD Right` port only if its preferences link that port to its PERFORMER LCD mapping, and it drops that link when the bridge reconnects. With the PERFORMER feed on, the bridge checks every 15 seconds and restores a missing link with `defaults` (`src/djay_lcd.rs`). It never replaces another choice, and it takes effect the next time djay opens.
 
 ---
 
@@ -154,7 +158,7 @@ flowchart LR
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controls and +56 outputs for djay's Looper (MIDI channel 5); nothing removed |
 | `tools/looper-pack-maker/` | new companion app; `src/djaydb.rs` renames loops in djay's library |
 
-All 83 bridge tests and 12 Looper Pack Maker tests pass, including tests for the djay record padding against real djay records.
+All 94 bridge tests and 12 Looper Pack Maker tests pass, including tests for the djay record padding against real djay records.
 
 ### How the screen images were made
 

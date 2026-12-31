@@ -136,6 +136,7 @@ pub fn run_ports(
             _performer_ports.push((input, output.create_virtual(name)?));
         }
         eprintln!("PERFORMER LCD telemetry enabled for C/D.");
+        crate::djay_lcd::keep_right_display();
     }
 
     ready

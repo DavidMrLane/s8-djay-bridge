@@ -201,6 +201,7 @@ pub(super) fn draw_deck(
             Rect::from_xywh(0.0, OVERVIEW_TOP, SCREEN_W, OVERVIEW_HEIGHT),
         );
     }
+    let sections = Sections::new(performer, performer_palette, track_duration, accent);
     if d.overview_waveform.is_none() && d.title.is_some() {
         // djay often sends C/D a blank or partial overview; its analysis file has the whole one.
         let whole = grid
@@ -214,7 +215,7 @@ pub(super) fn draw_deck(
                     && performer.overview.iter().all(|column| column.height == 0))
         });
         match whole {
-            Some(columns) => draw_analysis_overview(canvas, columns, accent),
+            Some(columns) => draw_analysis_overview(canvas, columns, &sections),
             None => draw_performer_overview(canvas, performer, performer_palette, d.duration, accent),
         }
     }
@@ -309,6 +310,8 @@ pub(super) fn draw_deck(
             playhead_fraction,
             track_duration,
             accent,
+            grid.map(|grid| (grid.levels.as_slice(), grid.levels_rate)),
+            &sections,
         );
         elapsed
     } else {

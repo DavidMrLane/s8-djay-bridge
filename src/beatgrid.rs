@@ -27,6 +27,9 @@ pub struct Grid {
     /// The whole-track waveform from djay's analysis (`waveInfoCompact`): per column, the peak
     /// and the average level, 0–255. Empty when the file has none.
     pub overview: Vec<(u8, u8)>,
+    /// The same levels at full resolution, and how many there are per second.
+    pub levels: Vec<(u8, u8)>,
+    pub levels_rate: f64,
 }
 
 impl Grid {
@@ -176,6 +179,8 @@ fn load(path: &Path, title: &str) -> Option<Grid> {
         return None;
     }
     let integer = |key: &str| tracker.get(key).and_then(|v| v.as_signed_integer());
+    let mut levels = Vec::new();
+    let mut levels_rate = 0.0;
     let overview = value
         .as_dictionary()
         .and_then(|d| d.get("waveInfoCompact"))
@@ -183,13 +188,26 @@ fn load(path: &Path, title: &str) -> Option<Grid> {
         .map(|wave| {
             let samples = |key: &str| {
                 let mut bytes = Vec::new();
-                wave.get(key)
+                wave.get(&format!("compressed{key}"))
                     .and_then(|v| v.as_data())
                     .and_then(|data| ZlibDecoder::new(data).read_to_end(&mut bytes).ok())
                     .map(|_| bytes)
+                    // djay stores them plain when compressing would not save space.
+                    .or_else(|| Some(wave.get(&format!("l{}", &key[1..]))?.as_data()?.to_vec()))
                     .unwrap_or_default()
             };
-            overview_columns(&samples("compressedLowRateWaveSamplesMax"), &samples("compressedLowRateWaveSamples"))
+            let peaks = samples("LowRateWaveSamplesMax");
+            let averages = samples("LowRateWaveSamples");
+            if let Some(rate) = wave
+                .get("lowRateWaveFinalSampleRate")
+                .and_then(|v| v.as_real())
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                && peaks.len() == averages.len()
+            {
+                levels_rate = rate;
+                levels = peaks.iter().copied().zip(averages.iter().copied()).collect();
+            }
+            overview_columns(&peaks, &averages)
         })
         .unwrap_or_default();
     Some(Grid {
@@ -200,6 +218,8 @@ fn load(path: &Path, title: &str) -> Option<Grid> {
             .filter(|n| (2..=8).contains(n))
             .unwrap_or(4) as usize,
         overview,
+        levels,
+        levels_rate,
     })
 }
 

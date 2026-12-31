@@ -18,6 +18,9 @@ pub(super) struct DecksCdState {
     grid_requests: mpsc::Sender<beatgrid::Request>,
     grid_replies: mpsc::Receiver<(usize, std::sync::Arc<beatgrid::Grid>)>,
     grid_requested: [Option<String>; 4],
+    /// When the analysis was last asked for and how many times: djay writes it (first the
+    /// beats, then the waveform) some seconds after loading a track it had not analysed.
+    grid_asked: [Option<(Instant, u8)>; 4],
     cover_requests: mpsc::Sender<cover_art::Request>,
     cover_replies: mpsc::Receiver<(usize, String, Vec<u8>)>,
     /// Title whose embedded cover was last asked for, per deck.
@@ -43,6 +46,7 @@ impl Default for DecksCdState {
             grid_requests,
             grid_replies,
             grid_requested: std::array::from_fn(|_| None),
+            grid_asked: [None; 4],
             cover_requests,
             cover_replies,
             cover_requested: std::array::from_fn(|_| None),
@@ -137,6 +141,8 @@ impl Bridge {
             let title = self.ui.decks[deck].title.clone();
             if title != self.decks_cd.grid_requested[deck] {
                 self.decks_cd.grid_requested[deck] = title.clone();
+                self.decks_cd.grid_asked[deck] =
+                    title.as_ref().map(|_| (std::time::Instant::now(), 1));
                 self.ui.performer_grids[deck] = None;
                 self.ui.file_overviews[deck] = None;
                 if let Some(title) = title.filter(|title| !title.is_empty()) {
@@ -153,6 +159,27 @@ impl Bridge {
                         artist,
                     });
                 }
+            }
+        }
+        const ASK_AGAIN: Duration = Duration::from_secs(6);
+        const MAX_ASKS: u8 = 15;
+        for deck in 2..4 {
+            let complete = self.ui.performer_grids[deck]
+                .as_ref()
+                .is_some_and(|grid| !grid.levels.is_empty());
+            if !complete
+                && let Some((at, asks)) = self.decks_cd.grid_asked[deck]
+                && asks < MAX_ASKS
+                && at.elapsed() >= ASK_AGAIN
+                && let Some(title) = self.decks_cd.grid_requested[deck].clone()
+            {
+                self.decks_cd.grid_asked[deck] = Some((std::time::Instant::now(), asks + 1));
+                let artist = self.ui.decks[deck].artist.clone();
+                let _ = self.decks_cd.grid_requests.send(beatgrid::Request {
+                    deck,
+                    title,
+                    artist,
+                });
             }
         }
         while let Ok((deck, title, columns)) = self.decks_cd.wave_replies.try_recv() {
