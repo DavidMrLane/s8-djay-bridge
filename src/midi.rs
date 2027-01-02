@@ -148,8 +148,12 @@ pub fn run_ports(
     let mut assembler = FragmentAssembler::default();
     let mut keepalive_sent = false;
     // djay identifies itself again when it is reopened and then sends nothing until answered.
+    // It also does so every few seconds while nothing plays, so an answer that changes nothing
+    // doubles the wait for the next one.
     const SILENCE: Duration = Duration::from_secs(3);
+    const LONGEST_SILENCE: Duration = Duration::from_secs(60);
     let mut heard_at = Instant::now();
+    let mut silence = SILENCE;
     let trace_bpm = std::env::var_os("S8_TRACE_BPM").is_some();
     let mut decks: HashMap<u32, DeckUpdate> = HashMap::new();
     let mut seen_deck_telemetry = std::collections::HashSet::new();
@@ -186,15 +190,19 @@ pub fn run_ports(
                     if let Some(assembled) = assembler.consume(&frame, Instant::now()) {
                         match telemetry::decode(&assembled) {
                             Some(Decoded::Identification)
-                                if !keepalive_sent || heard_at.elapsed() >= SILENCE =>
+                                if !keepalive_sent || heard_at.elapsed() >= silence =>
                             {
                                 heard_at = Instant::now();
+                                if keepalive_sent {
+                                    silence = (silence * 2).min(LONGEST_SILENCE);
+                                }
                                 telemetry_output.send(&telemetry::startup_keepalive()).context("sending SYSTEM ONE peer identification")?;
                                 keepalive_sent = true;
                                 eprintln!("djay identified the SYSTEM ONE endpoint; sent one telemetry keepalive.");
                             }
                             Some(Decoded::Deck(update)) => {
                                 heard_at = Instant::now();
+                                silence = SILENCE;
                                 if seen_deck_telemetry.insert(update.deck) {
                                     tracing::debug!(target: "s8_layers", deck = update.deck + 1, "First SYSTEM ONE deck update");
                                 }
@@ -340,6 +348,7 @@ pub fn run_ports(
                             }
                             Some(Decoded::Library(update)) => {
                                 heard_at = Instant::now();
+                                silence = SILENCE;
                                 if let Some(row) = update.selected {
                                     tracing::debug!(
                                         target: "s8_browse",
