@@ -49,6 +49,8 @@ SYSTEM ONE telemetry only covers decks A and B. For decks C and D, the bridge no
 
 **Section colours.** Decks C/D take djay's section colours from the overview it sends on the PERFORMER feed, for the whole overview and for the detail. Without it they use the hot cue colours, and only then a single deck colour.
 
+**Colours on the S8.** The waveform keeps the blue in djay's pink (Chorus), which used to turn red, and its ambers are moved slightly towards orange because the S8 panel shows them yellower. Hot-cue pads on decks C/D take the colours of djay's cues instead of a fixed palette, and green, turquoise and pinkish red no longer fall on a neighbouring colour on any deck.
+
 **This changes a djay setting.** djay sends deck D's colours to the `Rane PERFORMER LCD Right` port only if its preferences link that port to its PERFORMER LCD mapping, and it drops that link when the bridge reconnects. With the PERFORMER feed on, the bridge checks every 15 seconds and restores a missing link with `defaults` (`src/djay_lcd.rs`). It never replaces another choice, and it takes effect the next time djay opens.
 
 ---
@@ -158,7 +160,7 @@ flowchart LR
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controls and +56 outputs for djay's Looper (MIDI channel 5); nothing removed |
 | `tools/looper-pack-maker/` | new companion app; `src/djaydb.rs` renames loops in djay's library |
 
-All 94 bridge tests and 12 Looper Pack Maker tests pass, including tests for the djay record padding against real djay records.
+All 97 bridge tests and 12 Looper Pack Maker tests pass, including tests for the djay record padding against real djay records.
 
 ### How the screen images were made
 

@@ -49,6 +49,8 @@ La telemetría SYSTEM ONE de djay solo cubre los decks A y B. Para los decks C y
 
 **Colores de las secciones.** Los decks C/D toman los colores de las secciones de la waveform completa que djay manda por PERFORMER, tanto arriba como en el detalle. Si no llega, usan los colores de los hot cues, y solo después un color único del deck.
 
+**Colores en el S8.** La waveform conserva el azul del rosado de djay (Chorus), que antes salía rojo, y los ámbar se mueven un poco hacia el naranja porque la pantalla del S8 los muestra más amarillos. Los pads de hot cue de los decks C/D toman los colores de los cues de djay en vez de una paleta fija, y el verde, el turquesa y el rojo rosado ya no caen en un color vecino en ningún deck.
+
 **Cambia un ajuste de djay.** djay manda los colores del deck D al puerto `Rane PERFORMER LCD Right` solo si sus preferencias lo unen a su mapeo de PERFORMER LCD, y quita esa unión cuando el bridge se reconecta. Con PERFORMER activo, el bridge lo revisa cada 15 segundos y la repone con `defaults` si falta (`src/djay_lcd.rs`). Nunca reemplaza otra elección, y hace efecto la próxima vez que se abre djay.
 
 ---
@@ -156,7 +158,7 @@ flowchart LR
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controles y +56 salidas para el Looper de djay (canal MIDI 5); no se quitó nada |
 | `tools/looper-pack-maker/` | app nueva; `src/djaydb.rs` renombra los loops en la biblioteca de djay |
 
-Pasan las 94 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
+Pasan las 97 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
 
 ### Cómo se generaron las capturas
 

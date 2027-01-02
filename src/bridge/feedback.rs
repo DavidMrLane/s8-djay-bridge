@@ -37,6 +37,7 @@ pub(super) fn refresh(
             }
             Some(cue_pad_values(
                 deck,
+                &ui.performer_decks[active].cues,
                 decks[active].hotcue_feedback | flashing,
                 flashing_off,
             ))

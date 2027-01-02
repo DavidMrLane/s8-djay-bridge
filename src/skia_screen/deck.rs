@@ -276,7 +276,7 @@ pub(super) fn draw_deck(
         // Decks C/D: hot cues from the PERFORMER feed on the overview too.
         for &(ms, argb) in performer.cues.iter().flatten() {
             let x = (f64::from(ms) / 1000.0 / duration).clamp(0.0, 1.0) as f32 * SCREEN_W;
-            let color = Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
+            let color = panel_color(Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8));
             triangle(
                 canvas,
                 x.clamp(5.0, SCREEN_W - 5.0),
@@ -398,7 +398,7 @@ pub(super) fn draw_deck(
         for &(ms, argb) in performer.cues.iter().flatten() {
             let x = detail_x(f64::from(ms) / 1000.0);
             if (0.0..=SCREEN_W).contains(&x) {
-                let color = Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
+                let color = panel_color(Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8));
                 triangle(canvas, x, DETAIL_TOP + 7.0, color, true);
                 triangle(canvas, x, DETAIL_BOTTOM - 7.0, color, false);
             }
