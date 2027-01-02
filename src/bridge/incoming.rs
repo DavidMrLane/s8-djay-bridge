@@ -33,7 +33,7 @@ impl Bridge {
                     let name = MIXER_CUES[channel];
                     if self.channels[channel].software {
                         self.encdr
-                            .set_led(device, name, mixer_cue_led_value(enabled));
+                            .reassert_led(device, name, mixer_cue_led_value(enabled));
                     } else if enabled && previous != Some(true) {
                         turn_off_mixer_cue(&self.tx, name);
                     }
@@ -120,8 +120,21 @@ impl Bridge {
                         let side = self.controller.deck_side(deck);
                         if self.ui.active_decks[side] == deck {
                             self.ui.browser_screens[side] = false;
+                            self.sides[side].browse_touch.loaded(std::time::Instant::now());
                             self.ui.load_warnings[side] = false;
                         }
+                    }
+                }
+                midi::Feedback::TrackNamed { deck } => {
+                    // Also when the track was already on the deck, where the title stays the same.
+                    let side = self.controller.deck_side(deck.min(3));
+                    if self.ui.active_decks[side] == deck
+                        && self.loading_ab.is_some_and(|(loading, _)| loading == side)
+                    {
+                        self.loading_ab = None;
+                        self.ui.browser_screens[side] = false;
+                        self.ui.load_warnings[side] = false;
+                        self.sides[side].browse_touch.loaded(std::time::Instant::now());
                     }
                 }
                 midi::Feedback::DeckProgress { deck, position } => {
@@ -212,6 +225,7 @@ impl Bridge {
                         self.ui.deck_covers[index] = None;
                         if self.decks[index].title.as_ref() != Some(title) {
                             if visible {
+                                self.sides[side].browse_touch.loaded(std::time::Instant::now());
                                 self.ui.browser_screens[side] = false;
                                 self.ui.load_warnings[side] = false;
                                 self.ui.deck_adjustment[side] = None;

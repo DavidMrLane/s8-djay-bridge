@@ -11,6 +11,13 @@ fn waveform_file() -> Option<PathBuf> {
 /// Startup option: begin with the alternate waveform, whatever was used last.
 const ALTERNATE_FLAG: &str = "--alternate-waveform";
 
+/// Startup option: touching the Browse knob opens the library.
+const BROWSE_TOUCH_FLAG: &str = "--browse-touch";
+
+pub fn touch_opens_browser() -> bool {
+    std::env::args_os().any(|arg| arg == BROWSE_TOUCH_FLAG)
+}
+
 pub fn load_waveform_style() -> WaveformStyle {
     startup_style(
         std::env::args_os().any(|arg| arg == ALTERNATE_FLAG),

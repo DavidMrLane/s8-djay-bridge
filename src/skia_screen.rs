@@ -82,9 +82,16 @@ const ROTARY_BATCH: u32 = 4;
 struct FolderStep {
     edge_step: bool,
     native: bool,
+    /// Row to select directly before taking the last step with the Browse buttons.
+    jump_from: Option<u32>,
     sent_at: Instant,
     expected: u32,
 }
+
+// djay loads every playlist a relative move crosses (seconds each with Apple Music).
+const JUMP_ROWS: u32 = 3;
+/// Just after opening, djay can take over 5 seconds to show one Apple Music playlist.
+const JUMP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct ScreenState {
     pub browser_screens: [bool; 2],
@@ -123,6 +130,16 @@ pub struct ScreenState {
     /// When the bridge started waiting for djay to show a newly opened list.
     library_wait_started: Option<Instant>,
     library_wait_nudged_at: Option<Instant>,
+    empty_list_since: Option<Instant>,
+    /// Cross long playlist lists with one direct selection plus one button step.
+    pub jump_browse: bool,
+    jump_rows_wait: Option<Instant>,
+    /// Since the last turn that djay has not caught up with.
+    lagging_since: Option<Instant>,
+    /// A press on Browse is waiting for djay to reach the highlighted row.
+    pub opening_queued: bool,
+    /// Since a track was sent to a deck that has not confirmed it.
+    pub loading_track_since: Option<Instant>,
     pub track_comments: TrackComments,
     /// Looper page (0-based) per side while that side's pads are in Looper mode.
     pub looper_screens: [Option<u8>; 2],
@@ -142,7 +159,7 @@ pub struct ScreenState {
     /// Decks C/D beat grids from djay's analysis files.
     pub performer_grids: [Option<Arc<Grid>>; 4],
     /// Decks C/D whole-track waveforms computed from the audio file, with the track's title.
-    pub file_overviews: [Option<(String, Arc<Vec<(u8, u8)>>)>; 4],
+    pub file_overviews: [Option<(String, Arc<crate::file_waveform::FileWave>)>; 4],
 }
 
 pub enum ControllerScreens {
@@ -186,6 +203,12 @@ impl Default for ScreenState {
             library_settle_until: None,
             library_wait_started: None,
             library_wait_nudged_at: None,
+            empty_list_since: None,
+            jump_browse: false,
+            jump_rows_wait: None,
+            lagging_since: None,
+            opening_queued: false,
+            loading_track_since: None,
             frame_marker: None,
             marker_side: None,
             detail_positions: [None; 4],
@@ -297,6 +320,14 @@ impl ScreenState {
             .as_ref()
             .is_some_and(|title| *title != self.library.title);
         if let Some(old_count) = self.leaving_library_count {
+            // djay only repeats the count when it changes. Rows without a count after asking
+            // again mean the count is still the old one, so the wait must end here too.
+            if self.library_wait_nudged_at.is_some()
+                && update.row_count.is_none()
+                && !update.rows.is_empty()
+            {
+                update.row_count = old_count;
+            }
             // Once the bridge has asked djay to send the list again, accept what it sends
             // even with the same title and count (e.g. a folder with as many items as the
             // list before it), instead of waiting for a change that never comes.
@@ -394,6 +425,49 @@ impl ScreenState {
             self.playlist_highlight = None;
         }
         self.library.apply(update);
+        if self.library.row_count == Some(0) {
+            self.empty_list_since.get_or_insert_with(Instant::now);
+        } else {
+            self.empty_list_since = None;
+        }
+    }
+
+    /// What the browser is waiting for djay to do, and for how long. Short waits stay quiet.
+    pub(crate) fn browser_wait(&self) -> Option<(&'static str, Option<Duration>)> {
+        const QUIET: Duration = Duration::from_millis(700);
+        const LONGEST: Duration = Duration::from_secs(30);
+        let since = |at: Option<Instant>| {
+            at.map(|at| at.elapsed())
+                .filter(|elapsed| (QUIET..LONGEST).contains(elapsed))
+        };
+        if let Some(elapsed) = since(self.loading_track_since) {
+            return Some(("DJAY IS LOADING THE TRACK", Some(elapsed)));
+        }
+        if self.library_navigation_pending() || self.empty_list_may_be_loading() {
+            let elapsed = since(self.library_wait_started.or(self.empty_list_since))?;
+            return Some(("DJAY IS OPENING THE LIST", Some(elapsed)));
+        }
+        if self.library.row_count.is_none() && self.library.title.is_empty() {
+            return Some(("WAITING FOR DJAY", None));
+        }
+        let behind = self
+            .playlist_highlight
+            .is_some_and(|row| self.library.selected != Some(row));
+        let elapsed = since(self.lagging_since).filter(|_| behind)?;
+        Some(if self.opening_queued {
+            ("DJAY IS CATCHING UP, THEN IT OPENS", Some(elapsed))
+        } else {
+            ("DJAY IS CATCHING UP", Some(elapsed))
+        })
+    }
+
+    /// Zero rows normally means an empty folder. Ask djay again for a moment in case the list
+    /// was still loading, then show it as empty.
+    fn empty_list_may_be_loading(&self) -> bool {
+        self.library.row_count == Some(0)
+            && self
+                .empty_list_since
+                .is_some_and(|since| since.elapsed() < Duration::from_secs(3))
     }
 
     pub fn enter_library_item(&mut self, side: usize, kind: &str) {
@@ -416,6 +490,9 @@ impl ScreenState {
             return None;
         }
         let count = self.library.row_count?;
+        if self.empty_list_may_be_loading() {
+            return None;
+        }
         if count == 0 || self.library.selected.is_some_and(|id| id != 0) || self.has_track_list() {
             self.entered_folder_side = None;
             return None;
@@ -441,6 +518,7 @@ impl ScreenState {
             self.library_wait_started = Some(Instant::now());
             self.library_wait_nudged_at = None;
         }
+        self.empty_list_since = None;
         self.library_settle_until = None;
         self.library_count_before_title = false;
         self.opening_playlist = opening_playlist;
@@ -498,7 +576,11 @@ impl ScreenState {
             let now = Instant::now();
             // Combine a continuous gesture into one relative move. Browse
             // presses flush the delay immediately.
-            let delay_ms = if self.rotary_browse || self.system_one_browse {
+            let delay_ms = if self.jump_browse && self.browsing_playlists() {
+                // Move djay once the knob rests, not to every playlist on the way. The
+                // highlight on the screen follows the knob meanwhile.
+                200
+            } else if self.rotary_browse || self.system_one_browse {
                 65
             } else {
                 85
@@ -506,6 +588,7 @@ impl ScreenState {
             self.playlist_send_after = Some(now + Duration::from_millis(delay_ms));
         }
         self.playlist_highlight = Some(next);
+        self.lagging_since = Some(Instant::now());
         selected.abs_diff(next)
     }
 
@@ -521,6 +604,10 @@ impl ScreenState {
     pub fn pending_native_row(&self) -> Option<u32> {
         let step = self.folder_step_in_flight.as_ref()?;
         step.native.then_some(step.expected)
+    }
+
+    pub fn pending_jump_from(&self) -> Option<u32> {
+        self.folder_step_in_flight.as_ref()?.jump_from
     }
 
     pub fn use_rotary_for_pending_step(&self) -> bool {
@@ -562,6 +649,17 @@ impl ScreenState {
                 }
                 return None;
             }
+            if step.jump_from.is_some()
+                && now.saturating_duration_since(step.sent_at) >= JUMP_TIMEOUT
+            {
+                // Direct selections can silence djay's feedback. Stop using them and let the
+                // next turn ask djay where it is instead of guessing the row.
+                tracing::debug!(target:"s8_browse", row = step.expected, "No answer to a playlist jump; back to single steps");
+                self.jump_browse = false;
+                self.folder_step_in_flight = None;
+                self.playlist_highlight = None;
+                self.library.selected = None;
+            }
             return None;
         }
         if self.has_track_list() {
@@ -595,8 +693,33 @@ impl ScreenState {
             return None;
         }
 
+        if self.jump_browse && self.browsing_playlists() && current.abs_diff(target) >= JUMP_ROWS {
+            let landing = target.checked_add_signed(-direction)?;
+            let known = [current, landing, target]
+                .iter()
+                .all(|&row| self.library.row(row).is_some());
+            if known {
+                self.jump_rows_wait = None;
+                self.folder_step_in_flight = Some(FolderStep {
+                    edge_step: true,
+                    native: false,
+                    jump_from: Some(landing),
+                    sent_at: now,
+                    expected: target,
+                });
+                return Some(direction);
+            }
+            // The rows around the target were just requested. Give them a moment.
+            let since = *self.jump_rows_wait.get_or_insert(now);
+            if now.saturating_duration_since(since) < Duration::from_secs(1) {
+                return None;
+            }
+        }
+        self.jump_rows_wait = None;
+
         // Native row indexes can address edges and single steps exactly.
         if self.system_one_browse
+            && !self.jump_browse
             && self.browsing_playlists()
             && self.library.rows.len() as u64 == count
             && first == 0
@@ -611,6 +734,7 @@ impl ScreenState {
             self.folder_step_in_flight = Some(FolderStep {
                 edge_step: false,
                 native: true,
+                jump_from: None,
                 sent_at: now,
                 expected: target,
             });
@@ -648,10 +772,20 @@ impl ScreenState {
         self.folder_step_in_flight = Some(FolderStep {
             edge_step,
             native: false,
+            jump_from: None,
             sent_at: now,
             expected: current.checked_add_signed(steps)?,
         });
         Some(steps)
+    }
+
+    /// The list is on screen but djay has not said which row is selected. It can stop
+    /// reporting the selection after SetLibraryCurrentRow.
+    pub fn selection_unknown(&self) -> bool {
+        !self.library_navigation_pending()
+            && self.library.row_count.is_some_and(|count| count > 0)
+            && self.library.selected.is_none()
+            && self.playlist_highlight.is_none()
     }
 
     pub fn next_uncached_folder_row(&self) -> Option<u32> {
@@ -669,6 +803,15 @@ impl ScreenState {
 
     /// What to do while "Opening list…" has waited too long for djay.
     pub fn library_wait_action(&mut self) -> Option<LibraryWait> {
+        if self.library_wait_started.is_none() && self.empty_list_may_be_loading() {
+            let since = self.empty_list_since?;
+            let last = self.library_wait_nudged_at.map_or(since, |at| at.max(since));
+            if last.elapsed() < Duration::from_secs(1) {
+                return None;
+            }
+            self.library_wait_nudged_at = Some(Instant::now());
+            return Some(LibraryWait::AskAgain);
+        }
         let started = self.library_wait_started?;
         // Ask djay to send the opened list again every 2 seconds while it is slow.
         // The bridge keeps waiting (Back still works) instead of showing an empty list.
@@ -734,7 +877,7 @@ impl ScreenState {
             canvas.translate((x, 0.0));
             canvas.clip_rect(Rect::from_wh(SCREEN_W, SCREEN_H), None, None);
             if self.browser_screens[i] {
-                if self.library_navigation_pending() {
+                if self.library_navigation_pending() || self.empty_list_may_be_loading() {
                     fill(
                         canvas,
                         0.0,
@@ -759,6 +902,9 @@ impl ScreenState {
                     } else if self.browser_sort_menu[i] {
                         draw_browser_sort(canvas, self.browser_sort);
                     }
+                }
+                if let Some((label, elapsed)) = self.browser_wait() {
+                    draw_browser_wait(canvas, label, elapsed);
                 }
                 if self.load_warnings[i] {
                     draw_load_warning(canvas);
@@ -809,7 +955,7 @@ impl ScreenState {
                     self.file_overviews[index]
                         .as_ref()
                         .filter(|(title, _)| deck.title.as_deref() == Some(title.as_str()))
-                        .map(|(_, columns)| columns.as_slice()),
+                        .map(|(_, wave)| wave.as_ref()),
                 );
                 if let Some(mode) = self.deck_adjustment[i] {
                     let (label, offset) = match mode {
@@ -1232,6 +1378,166 @@ mod browser_tests {
                 assert!(screen.folder_confirmed(target));
             }
         }
+    }
+
+    #[test]
+    fn a_list_reported_empty_is_asked_for_again_until_its_rows_arrive() {
+        let mut screen = ScreenState::default();
+        screen.library.title = "Playlists".into();
+        screen.library.row_count = Some(190);
+        screen.await_library_navigation(true);
+        screen.update_library(LibraryUpdate {
+            title: Some("Apple Music list".into()),
+            row_count: Some(0),
+            selected: Some(0),
+            ..Default::default()
+        });
+        assert!(screen.empty_list_may_be_loading());
+        assert!(screen.library_wait_action().is_none());
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        screen.empty_list_since = ago(2);
+        assert!(screen.library_wait_action().is_some());
+        assert!(screen.library_wait_action().is_none());
+        // Repeated empty reports do not restart the wait, which ends after 3 seconds.
+        screen.empty_list_since = ago(4);
+        screen.update_library(LibraryUpdate {
+            selected: Some(0),
+            ..Default::default()
+        });
+        assert!(!screen.empty_list_may_be_loading());
+        screen.update_library(LibraryUpdate {
+            row_count: Some(21),
+            ..Default::default()
+        });
+        assert!(screen.empty_list_since.is_none());
+    }
+
+    fn long_list(jump_browse: bool) -> ScreenState {
+        let mut screen = ScreenState {
+            jump_browse,
+            ..Default::default()
+        };
+        screen.update_library(LibraryUpdate {
+            row_count: Some(190),
+            selected: Some(16),
+            rows: (0..100)
+                .map(|id| crate::telemetry::LibraryRow {
+                    id,
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        screen
+    }
+
+    #[test]
+    fn a_long_turn_jumps_next_to_the_target_and_takes_one_step() {
+        let mut screen = long_list(true);
+        for (steps, landing, target) in [(79, 94, 95), (-75, 21, 20)] {
+            screen.advance_playlist_highlight(steps);
+            screen.flush_playlist_scroll();
+            assert_eq!(screen.next_folder_scroll(), Some(steps.signum()));
+            assert_eq!(screen.pending_jump_from(), Some(landing));
+            assert_eq!(screen.pending_native_row(), None);
+            // djay may report the landing row before the target.
+            for row in [landing, target] {
+                assert!(!screen.folder_confirmed(target));
+                screen.update_library(LibraryUpdate {
+                    selected: Some(row),
+                    ..Default::default()
+                });
+            }
+            assert!(screen.folder_confirmed(target));
+        }
+        // Short turns keep using the buttons only.
+        screen.advance_playlist_highlight(2);
+        screen.flush_playlist_scroll();
+        assert_eq!(screen.next_folder_scroll(), Some(2));
+        assert_eq!(screen.pending_jump_from(), None);
+    }
+
+    #[test]
+    fn a_jump_without_an_answer_goes_back_to_single_steps() {
+        let mut screen = long_list(true);
+        screen.advance_playlist_highlight(20);
+        screen.flush_playlist_scroll();
+        let now = Instant::now();
+        assert_eq!(screen.folder_scroll_at(now), Some(1));
+        assert_eq!(screen.folder_scroll_at(now + Duration::from_secs(14)), None);
+        assert!(screen.pending_jump_from().is_some());
+        assert_eq!(screen.folder_scroll_at(now + JUMP_TIMEOUT), None);
+        assert!(!screen.jump_browse);
+        assert!(screen.selection_unknown());
+    }
+
+    #[test]
+    fn a_jump_waits_briefly_for_rows_that_have_not_arrived() {
+        let mut screen = long_list(true);
+        screen.advance_playlist_highlight(120);
+        screen.flush_playlist_scroll();
+        let now = Instant::now();
+        assert_eq!(screen.folder_scroll_at(now), None);
+        assert_eq!(screen.folder_scroll_at(now + Duration::from_secs(1)), Some(8));
+        assert_eq!(screen.pending_jump_from(), None);
+    }
+
+    #[test]
+    fn browser_says_what_it_waits_for_until_djay_catches_up() {
+        let screen = ScreenState::default();
+        assert_eq!(screen.browser_wait(), Some(("WAITING FOR DJAY", None)));
+        let mut screen = long_list(true);
+        assert!(screen.browser_wait().is_none());
+        screen.advance_playlist_highlight(5);
+        assert!(screen.browser_wait().is_none());
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        screen.lagging_since = ago(2);
+        assert_eq!(screen.browser_wait().unwrap().0, "DJAY IS CATCHING UP");
+        screen.opening_queued = true;
+        assert_eq!(
+            screen.browser_wait().unwrap().0,
+            "DJAY IS CATCHING UP, THEN IT OPENS"
+        );
+        screen.update_library(LibraryUpdate {
+            selected: Some(21),
+            ..Default::default()
+        });
+        assert!(screen.browser_wait().is_none());
+        screen.await_library_navigation(true);
+        screen.library_wait_started = ago(1);
+        assert_eq!(screen.browser_wait().unwrap().0, "DJAY IS OPENING THE LIST");
+        screen.loading_track_since = ago(1);
+        assert_eq!(screen.browser_wait().unwrap().0, "DJAY IS LOADING THE TRACK");
+        screen.loading_track_since = ago(31);
+        assert_eq!(screen.browser_wait().unwrap().0, "DJAY IS OPENING THE LIST");
+    }
+
+    #[test]
+    fn rows_without_a_count_end_the_wait_once_djay_was_asked_again() {
+        let mut screen = ScreenState::default();
+        screen.library.title = "Playlists".into();
+        screen.library.row_count = Some(190);
+        screen.await_library_navigation(true);
+        let rows = || LibraryUpdate {
+            rows: vec![crate::telemetry::LibraryRow {
+                kind: "Playlist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        screen.update_library(rows());
+        assert!(screen.library_navigation_pending());
+        screen.library_wait_nudged_at = Some(Instant::now());
+        screen.update_library(rows());
+        assert!(!screen.library_navigation_pending());
+        assert_eq!(screen.library.row_count, Some(190));
+        assert!(screen.selection_unknown());
+        screen.update_library(LibraryUpdate {
+            selected: Some(4),
+            ..Default::default()
+        });
+        assert!(!screen.selection_unknown());
     }
 
     #[test]

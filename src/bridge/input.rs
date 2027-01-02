@@ -151,17 +151,17 @@ impl Bridge {
             "right_loop_touch" => self.sides[1].loop_touched = touched,
             name @ ("left_browse_touch" | "right_browse_touch") => {
                 let side = usize::from(name == "right_browse_touch");
+                let now = std::time::Instant::now();
                 if touched {
-                    self.sides[side].browse_touch_released = None;
-                    if !self.ui.browser_screens[side]
+                    let can_open = self.touch_opens_browser
+                        && !self.ui.browser_screens[side]
                         && self.decks[self.ui.active_decks[side]].pad_mode != PadMode::Looper
-                        && self.ui.deck_adjustment[side].is_none()
-                    {
+                        && self.ui.deck_adjustment[side].is_none();
+                    if self.sides[side].browse_touch.touch(can_open, now) {
                         self.ui.browser_screens[side] = true;
-                        self.sides[side].browse_touch_opened = true;
                     }
-                } else if self.sides[side].browse_touch_opened {
-                    self.sides[side].browse_touch_released = Some(std::time::Instant::now());
+                } else {
+                    self.sides[side].browse_touch.release(now);
                 }
             }
             name @ ("left_screen_encoder_touch_1" | "right_screen_encoder_touch_1") => {
@@ -471,7 +471,7 @@ impl Bridge {
                 }
                 121 if self.looper_browse_press(deck, pressed) => return,
                 121 => {
-                    self.sides[deck].browse_touch_opened = false;
+                    self.sides[deck].browse_touch.keep_open(std::time::Instant::now());
                     if pressed {
                         tracing::debug!(
                             target: "s8_browse",
@@ -551,6 +551,8 @@ impl Bridge {
                         if target >= 2 {
                             self.pending_track_load[target] =
                                 track.map(|row| (row.clone(), self.ui.browser_cover(row.id)));
+                        } else if track_selected {
+                            self.loading_ab = Some((deck, std::time::Instant::now()));
                         }
                         if !track_selected {
                             self.sides[deck].browse_press_cc = None;
@@ -590,9 +592,18 @@ impl Bridge {
                             self.decks[active].pad_mode,
                         );
                     }
-                    if mode != PadMode::Looper {
-                        eprintln!("S8 pad mode selected: {name}");
+                    if mode == PadMode::Looper {
+                        // The Looper belongs to no deck. Passing Freeze on would put the
+                        // track into djay's Slicer.
+                        return;
                     }
+                    eprintln!("S8 pad mode selected: {name}");
+                }
+                // The release of that Freeze press.
+                cc if !pressed
+                    && self.controller.pad_mode(cc, false) == Some(PadMode::Looper) =>
+                {
+                    return;
                 }
                 cc @ 8..=15 => {
                     if !pressed || self.looper_pad(deck, cc) {
@@ -706,7 +717,7 @@ impl Bridge {
                     None => {
                         self.ui.browser_screens[index] = true;
                         self.pending_folder_entry = None;
-                        self.sides[index].browse_touch_opened = false;
+                        self.sides[index].browse_touch.keep_open(std::time::Instant::now());
                         if self.sides[index].shift && self.ui.queue_jump_turn(index, delta) {
                             return;
                         }
@@ -719,10 +730,16 @@ impl Bridge {
                             highlight = ?self.ui.browser_highlight(),
                             "Browse knob turned"
                         );
-                        if !self.ui.has_track_list() {
+                        // Without a known row the turn would do nothing. Pass it on as plain
+                        // steps, which also makes djay report the selection again.
+                        let steps = if self.ui.selection_unknown() {
+                            delta.unsigned_abs()
+                        } else if !self.ui.has_track_list() {
                             self.folder_scroll_side = side;
                             return;
-                        }
+                        } else {
+                            steps
+                        };
                         (if delta > 0 { 76 } else { 120 }, steps)
                     }
                 };

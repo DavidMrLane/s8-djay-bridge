@@ -12,7 +12,7 @@ The screen images are **not mock-ups**. They come from the bridge's own drawing 
 |---|---|---|
 | Deck screen | Plain-text stats, playhead centered | Key and BPM in coloured tags, red countdown for the last 30 s, played part dimmed, playhead moved left, cue names |
 | Decks C/D | No waveform or track data | Waveform (whole track from the audio file when djay sends none), loop, beat grid, cues, title and cover art |
-| Browser | v0.2.0 navigation | Same navigation, plus blue folder icons, touch Browse to open, and a re-ask when "Opening list…" waits too long |
+| Browser | v0.2.0 navigation | Same navigation, plus blue folder icons, optional touch on Browse to open (`--browse-touch`), and a re-ask when "Opening list…" waits too long |
 | Looper | Not available | Looper pad mode with its own screens, 3 pages, djay colours, pack picture, faders with soft takeover |
 | Looper packs | djay's packs only | Pack picker (with pictures) on the Browse knob, plus the **Looper Pack Maker** app: custom loops **with their own names in djay** |
 | Overlays | BPM and key only | Loop length when touching the Loop knob, even without telemetry |
@@ -62,7 +62,9 @@ SYSTEM ONE telemetry only covers decks A and B. For decks C and D, the bridge no
 1. **Blue folder icon** before the current list's name.
 2. **Blue folder icon** on every folder or playlist row, so it is clear where you are in the library.
 
-**Touching the Browse knob** shows the library, as Traktor does. It closes 3 seconds after release unless the knob was turned or pressed.
+**Touching the Browse knob** shows the library only with `--browse-touch` on the startup command; it is off by default. The view then closes 3 seconds after release, or 4 if the knob was turned or pressed. Loading a track returns to the deck, also when it is the track already on it.
+
+**Long lists** are crossed with one `SetLibraryCurrentRow` next to the target plus one Up/Down step, because djay stops reporting the selection after a bare row change. While djay is behind, an amber band says what the bridge waits for. An empty list says so, and djay is answered again when it reopens while the bridge runs.
 
 Navigation keeps v0.2.0's own logic, including direct playlist selection and Shift + Browse jumps. One addition: when **"Opening list…"** waits more than 1.2 s, the bridge asks djay for the list again every 2 s and accepts the answer even if the new list has the same title and row count as the previous one. Before, that case could leave the screen waiting.
 
@@ -70,7 +72,7 @@ Navigation keeps v0.2.0's own logic, including direct playlist selection and Shi
 
 ## 3. Looper (new)
 
-**Freeze** switches the pads to Looper mode. **Shift + Freeze** opens the Slicer.
+**Freeze** switches the pads to Looper mode. **Shift + Freeze** opens the Slicer. Entering the Looper leaves the pad mode of the track in djay alone.
 
 ![Looper screen](img/looper_en.png)
 
@@ -160,7 +162,7 @@ flowchart LR
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controls and +56 outputs for djay's Looper (MIDI channel 5); nothing removed |
 | `tools/looper-pack-maker/` | new companion app; `src/djaydb.rs` renames loops in djay's library |
 
-All 97 bridge tests and 12 Looper Pack Maker tests pass, including tests for the djay record padding against real djay records.
+All 105 bridge tests and 12 Looper Pack Maker tests pass, including tests for the djay record padding against real djay records.
 
 ### How the screen images were made
 

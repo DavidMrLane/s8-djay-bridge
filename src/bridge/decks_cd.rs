@@ -26,7 +26,11 @@ pub(super) struct DecksCdState {
     /// Title whose embedded cover was last asked for, per deck.
     cover_requested: [Option<String>; 4],
     wave_requests: mpsc::Sender<file_waveform::Request>,
-    wave_replies: mpsc::Receiver<(usize, String, Vec<(u8, u8)>)>,
+    wave_replies: mpsc::Receiver<(usize, String, Option<file_waveform::FileWave>)>,
+    /// When the track's file was not found, and how many times.
+    wave_missing: [Option<(std::time::Instant, u8)>; 4],
+    /// The missing file has not been looked for again yet.
+    wave_waiting: [bool; 4],
 }
 
 impl Default for DecksCdState {
@@ -52,6 +56,8 @@ impl Default for DecksCdState {
             cover_requested: std::array::from_fn(|_| None),
             wave_requests,
             wave_replies,
+            wave_missing: [None; 4],
+            wave_waiting: [false; 4],
         }
     }
 }
@@ -145,6 +151,8 @@ impl Bridge {
                     title.as_ref().map(|_| (std::time::Instant::now(), 1));
                 self.ui.performer_grids[deck] = None;
                 self.ui.file_overviews[deck] = None;
+                self.decks_cd.wave_missing[deck] = None;
+                self.decks_cd.wave_waiting[deck] = false;
                 if let Some(title) = title.filter(|title| !title.is_empty()) {
                     let artist = self.ui.decks[deck].artist.clone();
                     // The whole-track waveform from the audio file, for when djay sends none.
@@ -164,9 +172,11 @@ impl Bridge {
         const ASK_AGAIN: Duration = Duration::from_secs(6);
         const MAX_ASKS: u8 = 15;
         for deck in 2..4 {
-            let complete = self.ui.performer_grids[deck]
-                .as_ref()
-                .is_some_and(|grid| !grid.levels.is_empty());
+            // The audio file gives the same levels; djay's live feed has the beats.
+            let complete = self.ui.file_overviews[deck].is_some()
+                || self.ui.performer_grids[deck]
+                    .as_ref()
+                    .is_some_and(|grid| !grid.levels.is_empty());
             if !complete
                 && let Some((at, asks)) = self.decks_cd.grid_asked[deck]
                 && asks < MAX_ASKS
@@ -182,9 +192,29 @@ impl Bridge {
                 });
             }
         }
-        while let Ok((deck, title, columns)) = self.decks_cd.wave_replies.try_recv() {
+        while let Ok((deck, title, wave)) = self.decks_cd.wave_replies.try_recv() {
             if self.decks_cd.grid_requested[deck].as_deref() == Some(title.as_str()) {
-                self.ui.file_overviews[deck] = Some((title, std::sync::Arc::new(columns)));
+                if let Some(wave) = wave {
+                    self.ui.file_overviews[deck] = Some((title, std::sync::Arc::new(wave)));
+                } else {
+                    let times = self.decks_cd.wave_missing[deck].map_or(0, |(_, times)| times);
+                    self.decks_cd.wave_missing[deck] = Some((std::time::Instant::now(), times + 1));
+                    self.decks_cd.wave_waiting[deck] = true;
+                }
+            }
+        }
+        const LOOK_AGAIN: Duration = Duration::from_secs(3);
+        const MAX_LOOKS: u8 = 6;
+        for deck in 2..4 {
+            if self.decks_cd.wave_waiting[deck]
+                && let Some((at, times)) = self.decks_cd.wave_missing[deck]
+                && times < MAX_LOOKS
+                && at.elapsed() >= LOOK_AGAIN
+                && let Some(title) = self.decks_cd.grid_requested[deck].clone()
+            {
+                self.decks_cd.wave_waiting[deck] = false;
+                let artist = self.ui.decks[deck].artist.clone();
+                let _ = self.decks_cd.wave_requests.send(file_waveform::Request { deck, title, artist });
             }
         }
         while let Ok((deck, grid)) = self.decks_cd.grid_replies.try_recv() {

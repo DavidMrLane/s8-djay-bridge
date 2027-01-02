@@ -24,6 +24,8 @@ pub enum Feedback {
     Deck(DeckUpdate),
     Library(LibraryUpdate),
     TrackLoaded { deck: usize },
+    /// djay named the track on deck A/B, which it does on every load.
+    TrackNamed { deck: usize },
     DeckProgress { deck: usize, position: f64 },
     Performer { deck: usize, update: crate::performer::Update },
     HotCue { deck: usize, pad: u8, active: bool },
@@ -145,6 +147,9 @@ pub fn run_ports(
     let mut framer = SysExFramer::default();
     let mut assembler = FragmentAssembler::default();
     let mut keepalive_sent = false;
+    // djay identifies itself again when it is reopened and then sends nothing until answered.
+    const SILENCE: Duration = Duration::from_secs(3);
+    let mut heard_at = Instant::now();
     let trace_bpm = std::env::var_os("S8_TRACE_BPM").is_some();
     let mut decks: HashMap<u32, DeckUpdate> = HashMap::new();
     let mut seen_deck_telemetry = std::collections::HashSet::new();
@@ -180,12 +185,16 @@ pub fn run_ports(
                 for frame in framer.consume(&bytes) {
                     if let Some(assembled) = assembler.consume(&frame, Instant::now()) {
                         match telemetry::decode(&assembled) {
-                            Some(Decoded::Identification) if !keepalive_sent => {
+                            Some(Decoded::Identification)
+                                if !keepalive_sent || heard_at.elapsed() >= SILENCE =>
+                            {
+                                heard_at = Instant::now();
                                 telemetry_output.send(&telemetry::startup_keepalive()).context("sending SYSTEM ONE peer identification")?;
                                 keepalive_sent = true;
                                 eprintln!("djay identified the SYSTEM ONE endpoint; sent one telemetry keepalive.");
                             }
                             Some(Decoded::Deck(update)) => {
+                                heard_at = Instant::now();
                                 if seen_deck_telemetry.insert(update.deck) {
                                     tracing::debug!(target: "s8_layers", deck = update.deck + 1, "First SYSTEM ONE deck update");
                                 }
@@ -208,7 +217,10 @@ pub fn run_ports(
                                 if update.clear || title_changed || artist_changed {
                                     *deck = DeckUpdate { deck: update.deck, ..DeckUpdate::default() };
                                 }
-                                if update.title.is_some() { deck.title = update.title; }
+                                if update.title.is_some() {
+                                    let _ = feedback.send(Feedback::TrackNamed { deck: update.deck as usize });
+                                    deck.title = update.title;
+                                }
                                 if update.artist.is_some() { deck.artist = update.artist; }
                                 if let Some(speed) = update.speed_state {
                                     if trace_bpm && deck.speed_state != Some(speed) {
@@ -327,6 +339,7 @@ pub fn run_ports(
                                 }
                             }
                             Some(Decoded::Library(update)) => {
+                                heard_at = Instant::now();
                                 if let Some(row) = update.selected {
                                     tracing::debug!(
                                         target: "s8_browse",

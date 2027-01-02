@@ -60,7 +60,9 @@ La telemetría SYSTEM ONE de djay solo cubre los decks A y B. Para los decks C y
 ![Navegador: antes y después](img/navegador_carpetas.png)
 
 - **Carpeta azul** junto al nombre de la lista y en cada carpeta o playlist, para saber dónde estás en la biblioteca.
-- **Tocar la perilla Browse** muestra la biblioteca, como en Traktor. Se cierra sola 3 segundos después de soltarla si no la giraste ni la presionaste.
+- **Tocar la perilla Browse** muestra la biblioteca, como en Traktor. Solo con `--browse-touch` en el comando de arranque; viene apagado. Se cierra sola 3 segundos después de soltarla, o 4 si la giraste o la presionaste. Al cargar una canción vuelve al deck, aunque sea la misma que ya tenía.
+- **Listas largas.** El bridge salta junto a la fila y da un solo paso. Mientras djay va atrasado, una franja ámbar dice qué se espera.
+- **Freeze** abre el Looper sin cambiar el modo de pads de la canción en djay.
 
 La navegación es la de v0.2.0, con la selección directa de playlists y los saltos con Shift + Browse. Solo se añadió esto: si **"Opening list…"** espera más de 1.2 s, el bridge le pide la lista a djay otra vez cada 2 s, y acepta la respuesta aunque la lista nueva tenga el mismo título y la misma cantidad de filas que la anterior. Antes ese caso podía dejar la pantalla esperando.
 
@@ -158,7 +160,7 @@ flowchart LR
 | `profiles/Kontrol S8 Bridge.djayMidiMapping` | +56 controles y +56 salidas para el Looper de djay (canal MIDI 5); no se quitó nada |
 | `tools/looper-pack-maker/` | app nueva; `src/djaydb.rs` renombra los loops en la biblioteca de djay |
 
-Pasan las 97 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
+Pasan las 105 pruebas del bridge y las 12 de Looper Pack Maker, incluidas las del relleno de los registros de djay comparadas con registros reales.
 
 ### Cómo se generaron las capturas
 

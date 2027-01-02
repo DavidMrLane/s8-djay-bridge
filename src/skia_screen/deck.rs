@@ -27,6 +27,28 @@ pub(super) fn deck_header_color(deck: usize) -> Color {
     }
 }
 
+pub(super) fn deck_letter(deck: usize) -> &'static str {
+    ["A", "B", "C", "D"][deck.min(3)]
+}
+
+/// A filled tag naming the deck: white for A/B and blue for C/D, like the line at the top.
+pub(super) fn draw_deck_tag(canvas: &Canvas, deck: usize, label: &str, rect: Rect, size: f32) {
+    let mut background = paint(deck_header_color(deck));
+    background.set_anti_alias(true);
+    canvas.draw_rrect(RRect::new_rect_xy(rect, 4.0, 4.0), &background);
+    let label_font = font(size);
+    let (_, bounds) = label_font.measure_str(label, None);
+    canvas.draw_str(
+        label,
+        (
+            rect.center_x() - bounds.center_x(),
+            rect.center_y() - bounds.center_y(),
+        ),
+        &label_font,
+        &paint(Color::from_rgb(12, 16, 20)),
+    );
+}
+
 pub(super) fn draw_deck(
     canvas: &Canvas,
     index: usize,
@@ -39,7 +61,7 @@ pub(super) fn draw_deck(
     detail_position: Option<f64>,
     comment: Option<&str>,
     grid: Option<&Grid>,
-    file_overview: Option<&[(u8, u8)]>,
+    file_wave: Option<&crate::file_waveform::FileWave>,
 ) {
     let alternate = style == WaveformStyle::Alternate;
     let playhead_fraction = style.playhead_fraction();
@@ -61,6 +83,8 @@ pub(super) fn draw_deck(
     if let Some(cover) = cover_image {
         draw_cover(canvas, cover, Rect::from_xywh(0.0, 6.0, 54.0, 54.0));
     }
+    draw_deck_tag(canvas, index, deck_letter(index), Rect::from_xywh(0.0, 62.0, 54.0, 24.0), 24.0);
+    let comment_x = 60.0;
     let tx = if d.artwork.is_some() || cover_image.is_some() {
         60.0
     } else {
@@ -97,8 +121,8 @@ pub(super) fn draw_deck(
     if let Some(comment) = comment {
         text(
             canvas,
-            &fit_width(comment, available, comment_size),
-            tx,
+            &fit_width(comment, STATS_LEFT - 12.0 - comment_x, comment_size),
+            comment_x,
             69.0,
             comment_size,
             Color::from_rgb(155, 168, 177),
@@ -119,7 +143,14 @@ pub(super) fn draw_deck(
             .zip(track_duration)
             .map(|(position, duration)| position * duration)
     });
+    // Before the first Play, decks C/D only report where their waveform starts.
     let elapsed = elapsed_seconds
+        .or_else(|| {
+            (d.waveform_chunks.is_empty() && d.title.is_some())
+                .then_some(performer.initial_detail_ms)
+                .flatten()
+                .map(|ms| f64::from(ms) / 1000.0)
+        })
         .map(format_time)
         .unwrap_or_else(|| "--:--".into());
     let duration = d
@@ -207,7 +238,7 @@ pub(super) fn draw_deck(
         let whole = grid
             .map(|grid| grid.overview.as_slice())
             .filter(|columns| !columns.is_empty())
-            .or(file_overview.filter(|columns| !columns.is_empty()));
+            .or(file_wave.map(|wave| wave.columns.as_slice()));
         // The original style keeps djay's section colours whenever djay sent any.
         let whole = whole.filter(|_| {
             alternate
@@ -276,7 +307,11 @@ pub(super) fn draw_deck(
         // Decks C/D: hot cues from the PERFORMER feed on the overview too.
         for &(ms, argb) in performer.cues.iter().flatten() {
             let x = (f64::from(ms) / 1000.0 / duration).clamp(0.0, 1.0) as f32 * SCREEN_W;
-            let color = panel_color(Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8));
+            let color = panel_color(Color::from_rgb(
+                (argb >> 16) as u8,
+                (argb >> 8) as u8,
+                argb as u8,
+            ));
             triangle(
                 canvas,
                 x.clamp(5.0, SCREEN_W - 5.0),
@@ -310,7 +345,11 @@ pub(super) fn draw_deck(
             playhead_fraction,
             track_duration,
             accent,
-            grid.map(|grid| (grid.levels.as_slice(), grid.levels_rate)),
+            grid.map(|grid| (grid.levels.as_slice(), grid.levels_rate))
+                .filter(|(levels, _)| !levels.is_empty())
+                .or(file_wave.map(|wave| {
+                    (wave.levels.as_slice(), crate::file_waveform::LEVELS_PER_SECOND)
+                })),
             &sections,
         );
         elapsed
@@ -398,7 +437,11 @@ pub(super) fn draw_deck(
         for &(ms, argb) in performer.cues.iter().flatten() {
             let x = detail_x(f64::from(ms) / 1000.0);
             if (0.0..=SCREEN_W).contains(&x) {
-                let color = panel_color(Color::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8));
+                let color = panel_color(Color::from_rgb(
+                (argb >> 16) as u8,
+                (argb >> 8) as u8,
+                argb as u8,
+            ));
                 triangle(canvas, x, DETAIL_TOP + 7.0, color, true);
                 triangle(canvas, x, DETAIL_BOTTOM - 7.0, color, false);
             }
