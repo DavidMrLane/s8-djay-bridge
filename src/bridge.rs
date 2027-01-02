@@ -24,8 +24,12 @@ use touch_strip::TouchStrip;
 
 use std::{collections::HashMap, time::Instant};
 mod browser;
+mod decks_cd;
 mod incoming;
 mod input;
+mod looper;
+use decks_cd::DecksCdState;
+use looper::LooperState;
 const MIXER_CUES: [&str; 4] = ["mixer_cue_a", "mixer_cue_b", "mixer_cue_c", "mixer_cue_d"];
 const MIXER_FILTERS: [&str; 4] = [
     "mixer_filter_on_a",
@@ -48,6 +52,8 @@ struct Bridge {
     shifted_hot_cues: HashMap<&'static str, (u8, usize, Option<Instant>)>,
     deck_leds: [HashMap<&'static str, LedValue>; 4],
     pending_track_load: [Option<(telemetry::LibraryRow, Option<encdr_skia::Image>)>; 4],
+    /// Side and time of a load on decks A/B. Its browser closes when the track arrives.
+    loading_ab: Option<(usize, Instant)>,
     mixer_vu_payload: [u8; 73],
     last_control: Option<[bool; 2]>,
     mixer_ready_at: Instant,
@@ -70,7 +76,11 @@ struct Bridge {
     devices: [encdr::DeviceId; 2],
     controller: Controller,
     encdr: Encdr,
+    /// Startup option: touching the Browse knob opens the library.
+    touch_opens_browser: bool,
     deleted_hot_cues: [u8; 4],
+    looper: LooperState,
+    decks_cd: DecksCdState,
 }
 pub(crate) fn run() -> Result<()> {
     // The stock mapping has Up/Down buttons. CC71 is only available
@@ -151,6 +161,7 @@ pub(crate) fn run() -> Result<()> {
     let events = encdr.events().clone();
     let mut ui = skia_screen::ScreenState::default();
     ui.system_one_browse = system_one_browse;
+    ui.jump_browse = system_one_browse;
     ui.direct_browse = direct_browse;
     ui.rotary_browse = rotary_browse;
     let (comments_tx, comments_rx) = bounded(1);
@@ -213,6 +224,7 @@ pub(crate) fn run() -> Result<()> {
         shifted_hot_cues,
         deck_leds,
         pending_track_load,
+        loading_ab: None,
         mixer_vu_payload,
         last_control,
         mixer_ready_at,
@@ -235,8 +247,12 @@ pub(crate) fn run() -> Result<()> {
         devices,
         controller,
         encdr,
+        touch_opens_browser: crate::settings::touch_opens_browser(),
         deleted_hot_cues: [0; 4],
+        looper: LooperState::default(),
+        decks_cd: DecksCdState::default(),
     };
+    bridge.ui.waveform_style = crate::settings::load_waveform_style();
     let mut clocks = [ScrollClock::default(); 4];
     let mut deadline = Instant::now();
     let rate = std::env::var("S8_DISPLAY_HZ")
@@ -276,6 +292,8 @@ pub(crate) fn run() -> Result<()> {
         bridge.sync_control(side_control, has_control);
         bridge.process_input(&events, side_control);
         bridge.tick_controls();
+        bridge.tick_looper();
+        bridge.tick_decks_cd();
         bridge.process_feedback(&state_rx, has_control);
         bridge.tick_browser();
         bridge.refresh_leds(side_control, has_control);
@@ -476,7 +494,20 @@ impl Bridge {
                 self.devices,
                 side_control,
                 self.trace_needle_drop,
+                self.looper.page,
             );
+            for side in 0..self.controller.screen_count() {
+                if side_control[side]
+                    && let Some(value) = self.looper_freeze_led(side)
+                {
+                    self.encdr.set_led_in_group(
+                        self.devices[side],
+                        self.controller.deck_led_group(side),
+                        "freeze_blue",
+                        value,
+                    );
+                }
+            }
         }
 
         // Both mixers use C/A/B/D order. Only send the 44 meter bytes to

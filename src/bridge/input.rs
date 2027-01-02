@@ -111,6 +111,7 @@ impl Bridge {
                     let _ = self.tx.send(message);
                 }
             }
+        } else if self.controller == Controller::S8 && self.looper_slider(name, value) {
         } else if let Some(mut message) = mapping::slider_message(&name, value) {
             if self.controller == Controller::S5 && name == "crossfader" {
                 message[2] = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
@@ -148,6 +149,21 @@ impl Bridge {
         match self.controller.input_name(name, side) {
             "left_loop_touch" => self.sides[0].loop_touched = touched,
             "right_loop_touch" => self.sides[1].loop_touched = touched,
+            name @ ("left_browse_touch" | "right_browse_touch") => {
+                let side = usize::from(name == "right_browse_touch");
+                let now = std::time::Instant::now();
+                if touched {
+                    let can_open = self.touch_opens_browser
+                        && !self.ui.browser_screens[side]
+                        && self.decks[self.ui.active_decks[side]].pad_mode != PadMode::Looper
+                        && self.ui.deck_adjustment[side].is_none();
+                    if self.sides[side].browse_touch.touch(can_open, now) {
+                        self.ui.browser_screens[side] = true;
+                    }
+                } else {
+                    self.sides[side].browse_touch.release(now);
+                }
+            }
             name @ ("left_screen_encoder_touch_1" | "right_screen_encoder_touch_1") => {
                 let side = usize::from(name == "right_screen_encoder_touch_1");
                 self.sides[side].sort_knob_touched = touched;
@@ -169,6 +185,27 @@ impl Bridge {
         pressed: bool,
     ) {
         let name = self.controller.input_name(name, side);
+        // FX Select has no state in djay: dim at rest, full while held.
+        if has_control
+            && self.controller == Controller::S8
+            && let Some(fx_side) = match name {
+                "left_fx_select" => Some(0),
+                "right_fx_select" => Some(1),
+                _ => None,
+            }
+        {
+            let value = if pressed {
+                LedValue::Bright
+            } else {
+                LedValue::Dim
+            };
+            self.encdr.set_led_in_group(
+                device,
+                self.controller.deck_led_group(fx_side),
+                "fx_select",
+                value,
+            );
+        }
         let name = match name {
             "left_screen_left_1"
                 if self.controller == Controller::S5 && self.ui.browser_screens[0] =>
@@ -212,7 +249,16 @@ impl Bridge {
                 if has_control {
                     let group = self.controller.deck_led_group(side);
                     update_deck_layer_led(&self.encdr, device, self.controller, side, active);
-                    for name in ["play", "cue", "sync_green", "flux", "fx_2", "fx_3", "fx_4"] {
+                    for name in [
+                        "play",
+                        "cue",
+                        "sync_green",
+                        "flux",
+                        "fx_select",
+                        "fx_2",
+                        "fx_3",
+                        "fx_4",
+                    ] {
                         let default = if name.starts_with("fx_") {
                             LedValue::Dim
                         } else {
@@ -336,10 +382,19 @@ impl Bridge {
                 "right_screen_right_3" if !self.ui.browser_screens[1] => {
                     self.ui.adjust_detail_zoom(1, 1)
                 }
+                "left_screen_right_4" if self.showing_deck(0) => self.switch_waveform_style(),
+                "right_screen_right_4" if self.showing_deck(1) => self.switch_waveform_style(),
                 _ => {}
             }
         }
         self.mapped_button(device, has_control, name, pressed);
+    }
+    fn showing_deck(&self, side: usize) -> bool {
+        !self.ui.browser_screens[side] && self.ui.looper_screens[side].is_none()
+    }
+    fn switch_waveform_style(&mut self) {
+        self.ui.waveform_style = self.ui.waveform_style.toggled();
+        crate::settings::save_waveform_style(self.ui.waveform_style);
     }
     fn mapped_button(
         &mut self,
@@ -350,6 +405,18 @@ impl Bridge {
     ) {
         if let Some(mut message) = mapping::button_message(&name, pressed) {
             let deck = usize::from(message[0] & 0x0f);
+            if message[1] == 0 {
+                tracing::debug!(
+                    target: "s8_play",
+                    side = deck,
+                    pressed,
+                    shift = self.sides[deck].shift,
+                    active = self.ui.active_decks[deck],
+                    playing = self.decks[self.ui.active_decks[deck]].playing,
+                    ?message,
+                    "Play button"
+                );
+            }
             if message[1] == 0 && pressed && self.sides[deck].shift {
                 let active = self.ui.active_decks[deck] as u8;
                 let scheduled_play = vec![0xbf, 40 + active, 127];
@@ -402,7 +469,9 @@ impl Bridge {
                     }
                     return;
                 }
+                121 if self.looper_browse_press(deck, pressed) => return,
                 121 => {
+                    self.sides[deck].browse_touch.keep_open(std::time::Instant::now());
                     if pressed {
                         tracing::debug!(
                             target: "s8_browse",
@@ -482,6 +551,8 @@ impl Bridge {
                         if target >= 2 {
                             self.pending_track_load[target] =
                                 track.map(|row| (row.clone(), self.ui.browser_cover(row.id)));
+                        } else if track_selected {
+                            self.loading_ab = Some((deck, std::time::Instant::now()));
                         }
                         if !track_selected {
                             self.sides[deck].browse_press_cc = None;
@@ -507,8 +578,12 @@ impl Bridge {
                     && let Some(mode) = self.controller.pad_mode(cc, self.sides[deck].shift) =>
                 {
                     let active = self.ui.active_decks[deck];
+                    if mode == PadMode::Looper {
+                        self.select_looper(deck);
+                    }
                     self.decks[active].pad_mode = mode;
                     self.sides[deck].displayed_pads = None;
+                    self.looper.freeze_led[deck] = None;
                     if has_control {
                         update_pad_mode_leds(
                             &self.encdr,
@@ -517,10 +592,21 @@ impl Bridge {
                             self.decks[active].pad_mode,
                         );
                     }
+                    if mode == PadMode::Looper {
+                        // The Looper belongs to no deck. Passing Freeze on would put the
+                        // track into djay's Slicer.
+                        return;
+                    }
                     eprintln!("S8 pad mode selected: {name}");
                 }
+                // The release of that Freeze press.
+                cc if !pressed
+                    && self.controller.pad_mode(cc, false) == Some(PadMode::Looper) =>
+                {
+                    return;
+                }
                 cc @ 8..=15 => {
-                    if !pressed {
+                    if !pressed || self.looper_pad(deck, cc) {
                         return;
                     }
                     let active = self.ui.active_decks[deck];
@@ -600,6 +686,11 @@ impl Bridge {
                 "browse_encoder_right" => Some(1),
                 _ => None,
             };
+            if let Some(side) = side
+                && self.looper_browse_turn(usize::from(side), delta)
+            {
+                return;
+            }
             if let Some(side) = side {
                 let index = usize::from(side);
                 let (cc, steps) = match self.ui.deck_adjustment[index] {
@@ -626,6 +717,7 @@ impl Bridge {
                     None => {
                         self.ui.browser_screens[index] = true;
                         self.pending_folder_entry = None;
+                        self.sides[index].browse_touch.keep_open(std::time::Instant::now());
                         if self.sides[index].shift && self.ui.queue_jump_turn(index, delta) {
                             return;
                         }
@@ -638,10 +730,16 @@ impl Bridge {
                             highlight = ?self.ui.browser_highlight(),
                             "Browse knob turned"
                         );
-                        if !self.ui.has_track_list() {
+                        // Without a known row the turn would do nothing. Pass it on as plain
+                        // steps, which also makes djay report the selection again.
+                        let steps = if self.ui.selection_unknown() {
+                            delta.unsigned_abs()
+                        } else if !self.ui.has_track_list() {
                             self.folder_scroll_side = side;
                             return;
-                        }
+                        } else {
+                            steps
+                        };
                         (if delta > 0 { 76 } else { 120 }, steps)
                     }
                 };

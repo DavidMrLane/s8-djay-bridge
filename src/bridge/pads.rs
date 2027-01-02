@@ -35,16 +35,48 @@ mod hot_cue_led_tests {
     }
 
     #[test]
+    fn decks_c_and_d_take_the_cue_colours_of_the_performer_feed() {
+        let mut cues = [None; 8];
+        cues[0] = Some((1_000, 0xff00_5aff));
+        cues[3] = Some((9_000, 0xffff_d60a));
+        let pads = cue_pad_values(&Default::default(), &cues, 0b0000_0011, 0);
+        assert_eq!(pads[0], LedValue::Rgb { r: 0, g: 0, b: 255 });
+        // Set, but without a colour from djay: the pad's usual one.
+        assert_eq!(pads[1], LedValue::Rgb { r: 255, g: 64, b: 0 });
+        // djay has not reported this pad as set.
+        assert_eq!(pads[3], LedValue::Off);
+    }
+
+    #[test]
+    fn djay_cue_colours_keep_their_hue() {
+        // The colours djay sends, as logged from its PERFORMER feed.
+        for (djay, pad) in [
+            (0xff_eb163a, [255, 0, 0]),
+            (0xff_ff3377, [255, 0, 48]),
+            (0xff_f27900, [255, 64, 0]),
+            (0xff_f2b600, [255, 224, 0]),
+            (0xff_22c715, [0, 255, 0]),
+            (0xff_00e586, [0, 255, 0]),
+            (0xff_00ccca, [0, 255, 255]),
+            (0xff_007eff, [0, 0, 255]),
+            (0xff_6a4dff, [32, 0, 255]),
+            (0xff_d12ab5, [255, 0, 192]),
+        ] {
+            assert_eq!(s8_pad_color(djay), pad, "{djay:x}");
+        }
+    }
+
+    #[test]
     fn blink_dark_phase_only_turns_off_the_scheduled_pad() {
         let deck = telemetry::DeckUpdate {
             cues: vec![0, 1],
             ..Default::default()
         };
-        let steady = cue_pad_values(&deck, 0, 0);
+        let steady = cue_pad_values(&deck, &[None; 8], 0, 0);
         assert!(matches!(steady[0], LedValue::Rgb { .. }));
         assert!(matches!(steady[1], LedValue::Rgb { .. }));
         assert_eq!(steady[2], LedValue::Off);
-        let blinking = cue_pad_values(&deck, 0, 1);
+        let blinking = cue_pad_values(&deck, &[None; 8], 0, 1);
         assert_eq!(blinking[0], LedValue::Off);
         assert_eq!(blinking[1..], steady[1..]);
     }
@@ -126,8 +158,10 @@ pub(super) fn update_pad_mode_leds(
     }
 }
 
+/// SYSTEM ONE telemetry has the cue colours of decks A/B. `performer_cues` has those of C/D.
 pub(super) fn cue_pad_values(
     deck: &telemetry::DeckUpdate,
+    performer_cues: &[Option<(i32, u32)>; 8],
     hotcue_feedback: u8,
     flashing_off: u8,
 ) -> [LedValue; 8] {
@@ -144,6 +178,7 @@ pub(super) fn cue_pad_values(
             .cue_colors
             .get(&cue)
             .copied()
+            .or(performer_cues[pad].map(|(_, argb)| argb))
             .unwrap_or(FALLBACK_COLORS[pad]);
         let [r, g, b] = s8_pad_color(color);
         LedValue::Rgb { r, g, b }
@@ -153,31 +188,41 @@ pub(super) fn cue_pad_values(
 pub(super) fn s8_pad_color(argb: u32) -> [u8; 3] {
     // The S8's pads wash djay's slightly mixed cue colors toward pink/yellow/turquoise.
     // Snap each telemetry color to the closest saturated pad color so the hue reads correctly.
-    const PALETTE: [[u8; 3]; 8] = [
-        [255, 0, 0],   // red
-        [255, 64, 0],  // orange
-        [0, 0, 255],   // blue
-        [255, 224, 0], // yellow
-        [0, 255, 0],   // green
-        [255, 0, 192], // hot pink
-        [0, 255, 255], // turquoise
-        [32, 0, 255],  // purple; reduced red to distinguish it from hot pink on the S8
+    const PALETTE: [([u8; 3], [u8; 3]); 9] = [
+        // (colour from djay, colour for the pad)
+        ([255, 0, 0], [255, 0, 0]),     // red
+        ([255, 64, 0], [255, 64, 0]),   // orange
+        ([0, 0, 255], [0, 0, 255]),     // blue
+        ([255, 224, 0], [255, 224, 0]), // yellow
+        ([0, 255, 0], [0, 255, 0]),     // green
+        ([255, 0, 192], [255, 0, 192]), // hot pink
+        ([0, 255, 255], [0, 255, 255]), // turquoise
+        ([32, 0, 255], [32, 0, 255]), // purple; reduced red to distinguish it from hot pink on the S8
+        // djay's section colours that fall closer to a neighbour than to their own hue.
+        ([255, 51, 119], [255, 0, 48]), // pinkish red, not hot pink
     ];
     let source = [
         ((argb >> 16) & 0xff) as i32,
         ((argb >> 8) & 0xff) as i32,
         (argb & 0xff) as i32,
     ];
-    *PALETTE
+    // djay has a green and a turquoise that are close together: tell them apart by hue, where
+    // 120 is pure green and 180 turquoise.
+    let [r, g, b] = source;
+    if g > r && g >= b && g > 100 && r < b && r * 2 < g {
+        let hue = 120 + 60 * (b - r) / (g - r);
+        return if hue < 163 { [0, 255, 0] } else { [0, 255, 255] };
+    }
+    PALETTE
         .iter()
-        .min_by_key(|target| {
+        .min_by_key(|(from, _)| {
             source
                 .iter()
-                .zip(target.iter())
-                .map(|(source, target)| (source - i32::from(*target)).pow(2))
+                .zip(from.iter())
+                .map(|(source, from)| (source - i32::from(*from)).pow(2))
                 .sum::<i32>()
         })
-        .unwrap_or(&[255, 255, 255])
+        .map_or([255, 255, 255], |(_, pad)| *pad)
 }
 
 pub(super) enum PadAction {
@@ -190,7 +235,7 @@ impl PadMode {
         match self {
             Self::HotCue => 0,
             Self::Loop => 1,
-            Self::Freeze => 2,
+            Self::Freeze | Self::Looper => 2,
             Self::Remix | Self::Stems => 3,
         }
     }
@@ -204,6 +249,8 @@ impl PadMode {
             Self::Remix => PadAction::Control(104 + pad),
             Self::Stems if pad < 4 => PadAction::Control(64 + pad),
             Self::Stems => PadAction::Solo(vec![0xbe, 32 + deck as u8 * 4 + (pad - 4), 127]),
+            // Looper pads are handled before this, with their own page layout.
+            Self::Looper => PadAction::Control(cc),
         }
     }
 }

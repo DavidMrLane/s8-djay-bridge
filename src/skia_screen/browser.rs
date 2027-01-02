@@ -1,4 +1,24 @@
 use super::*;
+/// A band over the last row while djay is behind, with the seconds it has taken so far and a
+/// moving mark that shows the bridge is alive.
+pub(super) fn draw_browser_wait(canvas: &Canvas, label: &str, elapsed: Option<Duration>) {
+    const TOP: f32 = 222.0;
+    const HEIGHT: f32 = 29.0;
+    const AMBER: Color = Color::from_rgb(255, 190, 60);
+    let label = elapsed.map_or_else(
+        || label.to_string(),
+        |elapsed| format!("{label}   {} s", elapsed.as_secs()),
+    );
+    fill(canvas, 0.0, TOP, SCREEN_W, HEIGHT, AMBER);
+    let width = font(17.0).measure_str(&label, None).0;
+    text(canvas, &label, (SCREEN_W - width) / 2.0, TOP + 19.0, 17.0, Color::from_rgb(12, 16, 20));
+    if let Some(elapsed) = elapsed {
+        const MARK: f32 = 80.0;
+        let travel = (elapsed.as_secs_f32() / 1.5).fract() * (SCREEN_W + MARK) - MARK;
+        fill(canvas, travel, TOP + HEIGHT - 4.0, MARK, 4.0, Color::from_rgb(12, 16, 20));
+    }
+}
+
 pub(super) fn draw_load_warning(canvas: &Canvas) {
     fill(
         canvas,
@@ -86,22 +106,23 @@ pub(super) fn draw_browser(
         Color::from_rgb(12, 16, 20),
     );
     fill(canvas, 0.0, 0.0, SCREEN_W, 3.0, accent);
+    // Blue folder before the current list's name, so you can see where you are.
+    draw_folder(canvas, 3.0, 7.0, 18.0, 14.0, FOLDER_BLUE);
     text(
         canvas,
-        &fit_width(&library.title.to_uppercase(), 378.0, 15.0),
-        2.0,
+        &fit_width(&library.title.to_uppercase(), 354.0, 15.0),
+        26.0,
         19.0,
         15.0,
         Color::WHITE,
     );
-    let browser_width = font(13.0).measure_str("BROWSER", None).0;
-    text(
+    // The deck that a press on Browse loads the track into.
+    draw_deck_tag(
         canvas,
-        "BROWSER",
-        SCREEN_W - browser_width - 2.0,
-        19.0,
-        13.0,
-        accent,
+        deck,
+        &format!("DECK {}", deck_letter(deck)),
+        Rect::from_xywh(SCREEN_W - 72.0, 4.0, 70.0, 18.0),
+        15.0,
     );
     fill(
         canvas,
@@ -157,7 +178,9 @@ pub(super) fn draw_browser(
             }
             30.0
         } else {
-            2.0
+            // Folders and playlists get the blue folder too.
+            draw_folder(canvas, 4.0, y + 8.0, 17.0, 13.0, FOLDER_BLUE);
+            26.0
         };
         text(
             canvas,
@@ -203,9 +226,15 @@ pub(super) fn draw_browser(
         }
     }
     if library.rows.is_empty() {
+        // Reached only after asking djay again for a while (see empty_list_may_be_loading).
+        let message = if library.row_count == Some(0) {
+            "EMPTY LIST · PRESS BACK"
+        } else {
+            "WAITING FOR LIBRARY TELEMETRY"
+        };
         text(
             canvas,
-            "WAITING FOR LIBRARY TELEMETRY",
+            message,
             104.0,
             145.0,
             14.0,
@@ -220,7 +249,11 @@ pub(super) fn draw_browser(
         1.0,
         Color::from_rgb(39, 50, 59),
     );
-    let count = format!("{}–{} OF {}", first + 1, end, total);
+    let count = if total == 0 {
+        "0 OF 0".to_string()
+    } else {
+        format!("{}–{} OF {}", first + 1, end, total)
+    };
     let count_width = font(12.0).measure_str(&count, None).0;
     text(
         canvas,

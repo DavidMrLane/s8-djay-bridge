@@ -16,6 +16,8 @@ pub enum PadMode {
     Freeze,
     Remix,
     Stems,
+    /// djay's Looper (S8: Freeze; Shift + Freeze keeps the Slicer).
+    Looper,
 }
 
 impl Controller {
@@ -23,6 +25,7 @@ impl Controller {
         Some(match button {
             78 => PadMode::HotCue,
             79 => PadMode::Loop,
+            80 if self == Self::S8 && !shift => PadMode::Looper,
             80 => PadMode::Freeze,
             81 if self == Self::S5 && shift => PadMode::Stems,
             81 => PadMode::Remix,

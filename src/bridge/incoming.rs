@@ -7,7 +7,11 @@ impl Bridge {
     ) {
         let device = self.devices[0];
         while let Ok(feedback) = state_rx.try_recv() {
+            if self.looper_feedback(&feedback) {
+                continue;
+            }
             match feedback {
+                midi::Feedback::LooperSample { .. } | midi::Feedback::LooperVolume { .. } => {}
                 midi::Feedback::MixerFilter { channel, enabled } => {
                     // The S8 feature report selects active or idle, with the
                     // firmware supplying the dim idle brightness.
@@ -29,7 +33,7 @@ impl Bridge {
                     let name = MIXER_CUES[channel];
                     if self.channels[channel].software {
                         self.encdr
-                            .set_led(device, name, mixer_cue_led_value(enabled));
+                            .reassert_led(device, name, mixer_cue_led_value(enabled));
                     } else if enabled && previous != Some(true) {
                         turn_off_mixer_cue(&self.tx, name);
                     }
@@ -38,6 +42,7 @@ impl Bridge {
                     let side = self.controller.deck_side(deck);
                     let visible = self.ui.active_decks[side] == deck;
                     if name == "play" {
+                        tracing::debug!(target: "s8_play", deck, ?value, "Play light from djay");
                         self.decks[deck].playing = !matches!(value, LedValue::Off);
                         if deck >= 2 {
                             tracing::debug!(target: "s8_performer", deck = deck + 1, playing = self.decks[deck].playing, "Play feedback");
@@ -94,6 +99,7 @@ impl Bridge {
                     if deck >= 2 {
                         self.ui.performer_decks[deck].clear_overview();
                     }
+                    self.cd_track_loaded(deck, self.pending_track_load[deck].is_some());
                     if let Some((track, cover)) = self.pending_track_load[deck].take() {
                         if !self.decks[deck].has_track_telemetry {
                             self.decks[deck].playing = false;
@@ -114,8 +120,21 @@ impl Bridge {
                         let side = self.controller.deck_side(deck);
                         if self.ui.active_decks[side] == deck {
                             self.ui.browser_screens[side] = false;
+                            self.sides[side].browse_touch.loaded(std::time::Instant::now());
                             self.ui.load_warnings[side] = false;
                         }
+                    }
+                }
+                midi::Feedback::TrackNamed { deck } => {
+                    // Also when the track was already on the deck, where the title stays the same.
+                    let side = self.controller.deck_side(deck.min(3));
+                    if self.ui.active_decks[side] == deck
+                        && self.loading_ab.is_some_and(|(loading, _)| loading == side)
+                    {
+                        self.loading_ab = None;
+                        self.ui.browser_screens[side] = false;
+                        self.ui.load_warnings[side] = false;
+                        self.sides[side].browse_touch.loaded(std::time::Instant::now());
                     }
                 }
                 midi::Feedback::DeckProgress { deck, position } => {
@@ -125,6 +144,7 @@ impl Bridge {
                     }
                 }
                 midi::Feedback::Performer { deck, update } => {
+                    self.cd_performer_info(deck, &update);
                     match &update {
                         performer::Update::Playhead { position_ms } => {
                             if self.ui.performer_decks[deck]
@@ -205,6 +225,7 @@ impl Bridge {
                         self.ui.deck_covers[index] = None;
                         if self.decks[index].title.as_ref() != Some(title) {
                             if visible {
+                                self.sides[side].browse_touch.loaded(std::time::Instant::now());
                                 self.ui.browser_screens[side] = false;
                                 self.ui.load_warnings[side] = false;
                                 self.ui.deck_adjustment[side] = None;

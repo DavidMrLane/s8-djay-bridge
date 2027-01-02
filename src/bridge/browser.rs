@@ -8,6 +8,36 @@ impl Bridge {
 
     pub(super) fn tick_browser(&mut self) {
         for side in 0..2 {
+            let waiting = self.ui.browser_wait().is_some();
+            let now = std::time::Instant::now();
+            let touch = &mut self.sides[side].browse_touch;
+            if waiting || self.ui.browser_sort_menu[side] {
+                touch.keep_open(now);
+            }
+            if touch.should_close(now) {
+                self.ui.browser_screens[side] = false;
+            }
+            if !self.ui.browser_screens[side] {
+                touch.closed();
+            }
+        }
+        self.ui.opening_queued = self.pending_folder_entry.is_some();
+        self.loading_ab = self
+            .loading_ab
+            .filter(|&(side, at)| {
+                self.ui.browser_screens[side] && at.elapsed() < Duration::from_secs(15)
+            });
+        if self.pending_track_load.iter().any(Option::is_some) {
+            self.ui.loading_track_since.get_or_insert_with(Instant::now);
+        } else {
+            self.ui.loading_track_since = self.loading_ab.map(|(_, at)| at);
+        }
+        if let Some(action) = self.ui.library_wait_action() {
+            tracing::debug!(target: "s8_browse", ?action, "djay is slow to show the opened list");
+            let _ = self.tx.send(telemetry::library_viewport(0));
+            self.last_library_viewport = None;
+        }
+        for side in 0..2 {
             self.ui.browser_sort_menu[side] = self.ui.browser_screens[side]
                 && (self.ui.has_track_list() || self.ui.browser_sort_menu[side])
                 && (self.sides[side].sort_knob_touched
@@ -64,7 +94,10 @@ impl Bridge {
             && let Some(steps) = self.ui.next_folder_scroll()
         {
             let absolute = self.ui.pending_native_row();
-            let mode = if absolute.is_some() {
+            let jump = self.ui.pending_jump_from();
+            let mode = if jump.is_some() {
+                "jump"
+            } else if absolute.is_some() {
                 "system-one"
             } else if self.ui.direct_browse {
                 "direct"
@@ -75,6 +108,9 @@ impl Bridge {
             };
             tracing::debug!(target:"s8_browse", mode, steps, confirmed=?self.ui.library.selected, target_row=?self.ui.browser_highlight(), "Sending folder scroll");
             let status = 0xb0 | self.folder_scroll_side;
+            if let Some(row) = jump {
+                let _ = self.tx.send(telemetry::library_current_row(row));
+            }
             // Use explicit Up/Down buttons near an edge to avoid rotary acceleration.
             if let Some(row) = absolute {
                 tracing::debug!(target:"s8_browse", row, "Sending SYSTEM ONE SetLibraryCurrentRow");
@@ -93,7 +129,7 @@ impl Bridge {
         if let Some((side, row, started)) = self.pending_folder_entry {
             if !self.ui.browser_screens[side]
                 || self.ui.browser_highlight() != Some(row)
-                || started.elapsed() >= Duration::from_secs(5)
+                || started.elapsed() >= Duration::from_secs(15)
             {
                 self.pending_folder_entry = None;
             } else if self.ui.folder_confirmed(row)
